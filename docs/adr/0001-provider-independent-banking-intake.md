@@ -1,135 +1,539 @@
 # ADR 0001 · Provider-independent banking intake for ERP Finance
 
-**Status** Proposed
+**Status** Proposed for implementation review
 
 **Date** 18 November 2026
 
-## Context and decision
+## Decision and pilot scope
 
-Finance needs evidence of booked bank movements to reconcile invoices and
-recorded payments. The first pilot uses Main Sequence GmbH's own Erste
-account. The same ERP workflow must later accept other banks through direct
-APIs, statement files, or account-information providers.
+Build a separate Python FastAPI service in `MainSequenceCorp/BankingConnectors`.
+Each adapter delivers the same versioned bank transaction evidence.
+ERP Finance owns canonical bank accounts and movements, invoice matching,
+reconciliation and accounting. The first adapter is an optional helper for
+Main Sequence GmbH's own Erste account, using a single-account George
+Business JSON export. An operator explicitly approves each accounting action.
+The bank-facing workflow reads statements. Payment initiation requires a
+separate decision.
 
-Build one Python BankingConnectors service with a versioned, provider-independent
-contract for bank transaction evidence. Keep each file parser and API client
-behind the same adapter interface. The Erste helper is a pilot adapter in this
-repository. It can run against operator-exported George Business statements
-before the service has any live banking authorization. Invoice management
-works with the connector absent, disabled, or temporarily unavailable.
-Payment initiation is outside this decision.
+The pilot includes statement upload, account mapping, transaction review,
+duplicate resolution, and posted customer receipts with optional invoice
+allocations. Known payers can leave a balance unallocated. Unknown payers,
+outgoing debits, bank fees, refunds, reversals and unsupported currencies
+remain visible for review. The pilot links reversal evidence to an original
+movement when supported by the evidence. It leaves accounting reversal to
+Finance's existing explicit commands. Phase 2 adds read-only account consent
+and bounded sync behind the same adapter interface. Payment initiation,
+automatic posting, bank balance reconciliation and cash-flow reporting are
+outside the pilot.
 
-## Ownership and Main Sequence binding
+```mermaid
+flowchart LR
+    George["Erste George Business export"] --> Erste["Erste file adapter"]
+    Other["Other bank file or accounts API"] --> Adapter["Additional adapter"]
+    Erste --> Connector["BankingConnectors API and private evidence"]
+    Adapter --> Connector
+    Registry["ERP runtime YAML and Shared Settings"] --> Connector
+    Registry --> Finance["ERP Finance intake and reconciliation"]
+    Connector -->|"Normalized evidence and scoped claims"| Finance
+    Finance --> Ledger["Existing invoices, payments, allocations and postings"]
+    Finance --> Review["Finance bank reconciliation screen"]
+```
 
-| Owner | Responsibilities |
+## ERP registration and repository layout
+
+The ERP registry publishes an Environment-scoped `connectors.yaml` at runtime.
+Use the `banking` connector key, its exact Main Sequence FastAPI
+`ResourceRelease` UID and stable installation UID, `erp.connector@v1`, and
+the `finance.banking-transactions` binding to `banking.transactions` and
+the `bank-reconciliation` workflow. Add a compatible installation through
+runtime publication once the workflow exists. Shared ERP Settings enables
+the binding separately. The API release and installation stay configured
+when it is disabled. The ERP build requires no banking release, and the
+normal Finance routes work with an empty registry.
+
+```yaml
+schema_version: 1
+environment_uid: "00000000-0000-4000-8000-000000000001"
+connectors:
+  banking:
+    release_uid: "00000000-0000-4000-8000-000000000002"
+    installation_uid: "00000000-0000-4000-8000-000000000003"
+    contract: erp.connector@v1
+bindings:
+  finance.banking-transactions:
+    connector: banking
+    capability: banking.transactions
+    module: finance
+    workflow: bank-reconciliation
+```
+
+These UUIDs are placeholders. The runtime publisher validates the actual
+release, workload, manifest and Environment before serving the binding.
+
+| Repository | Implementation location and owner |
 | --- | --- |
-| BankingConnectors | Parse files, discover authorized accounts, manage provider consent and credentials, fetch bounded pages, normalize transactions, preserve source provenance, and issue scoped review evidence. |
-| ERP Finance | Own the operating-company bank-account registry, source-account mappings, payer identity resolution, durable movement identities, duplicate review, invoice matching, recorded payments, allocations, reversals, and the accounting audit. |
-| Shared ERP Settings | Discover the approved BankingConnectors installation, enable the optional Finance capability, and present connection and account-mapping status to authorized users. |
+| BankingConnectors | `api/app/main.py` serves shared connector routes. Within `src/banking_connectors/`, `contracts/` holds wire models and fixtures, `adapters/` holds the interface and implementations, `commands.py` implements operator provisioning, and `metatables/`, `migrations/` and `services/` own the source store and lifecycle. |
+| MainSequenceCRMAPI | `api/erp/finance/` serves banking management and Finance intake. `src/erp/finance/banking/` owns matching and guarded transaction plans, with models and additive revisions in the existing Finance MetaTables provider. The shared ERP Settings API owns registration and admission. |
+| ERP frontend | `src/erp/finance/` owns **Finance → Bank reconciliation**. Shared **Settings → Connectors** lists and enables the installation. Finance documents account mapping, uploading, review, errors, disconnect and recovery. |
 
-Use ERP ADR 0002's connector and intake boundaries. Expose a capability such
-as `banking.transactions` under `erp.connector@v1`, with typed schemas for
-account discovery where supported, preview, and Finance intake under `erp.intake@v1`. Finance resolves the exact
-approved BankingConnectors release from server configuration for its
-Organization Environment. Settings controls whether the installed binding may be used.
-Bank or provider choices select adapter-owned configuration for a connection.
-ERP's build requires neither a release UID nor a provider SDK.
+Deploy the connector independently after local verification and approval.
+Browser calls use Command Center delegation to the registration's exact
+release. ERP and connector workload calls use authenticated Main Sequence
+release transport. Servers derive actor and Environment from verified context
+and compare the calling workload and destination against the binding.
 
-A company banking administrator authorizes or selects business accounts.
-Finance reviewers need the existing Finance permissions for the specific action
-and company. An account mapping is an explicit, versioned Finance decision.
-A bank account holder name, IBAN, or consent alone cannot grant Finance access.
-Support multiple accounts and providers with separate scopes. Distinguish
-unprovisioned, disabled, authorized, disconnected and unavailable states.
+## Data model
 
-The connector owns a private MetaTables namespace, migration provider, and
-encrypted provider credentials. Keep encryption key material separate
-from provider values. Return masked identifiers and connection status to
-Settings. Keep credentials, unredacted statements, and raw bank payloads out
-of ordinary logs and browser responses. Limit access to any retained raw
-evidence and apply an explicit retention policy. A future API release and
-migration Job belong to this CodeRepository's exact Environment branch
-and require approval after isolated local verification.
+Use SQLAlchemy-authored `PlatformManagedMetaTable` models and owner-specific
+Alembic providers. UIDs are UUID primary keys unless a composite key is shown.
+Use UTC timestamps, calendar dates for banking dates, and decimal strings for
+exact amounts. “UQ” denotes a database uniqueness constraint. Add indexes on
+foreign keys and access paths listed below. Scope joins and mutations to the
+verified Environment and owning account. Foreign keys are local to an owning
+service. Cross-service IDs are validated references.
 
-## Adapter and transaction contract
+### BankingConnectors tables
 
-An adapter declares its capabilities and implements bounded transaction reads.
-A file adapter reads a validated file for an explicitly selected account. An
-API adapter can additionally discover authorized accounts and use its own
-authorization and cursor handling. Attest the source account, adapter and
-installation in either lane. Use opaque cursors and typed actionable outcomes
-for invalid files, expired authorization, temporary failures, and partial
-coverage. Advance a sync checkpoint only after the corresponding evidence is
-durably accepted. Use bounded overlap and deliberate backfill to recover late
-bookings and retries. Keep provider pagination tokens inside the connector.
+Use namespace `banking-connectors`, physical prefix `banking_connectors__` and
+logical IDs `banking_connectors.<suffix>`. The connector workload owns writes.
 
-Normalize each entry to a scoped source account and provider identifiers if
-available, booking and value dates where supplied, signed Decimal amount as
-a string, currency, booked or pending state, and available counterparty and
-remittance fields. Keep structured payment references separate from free-text
-remittance and preserve source provenance. State corrections, reversals and
-missing fields explicitly. Pending records can inform review. Booked evidence
-is required to record settlement. Unsupported currencies stay in review until
-Finance supports them.
+| Model and table suffix | Required fields and constraints |
+| --- | --- |
+| `Installation` · `installation` | `uid, environment_uid, state, created_at`. The public UID is the one registered in ERP Settings. A retired installation serves lifecycle recovery for previously issued grants. |
+| `SourceAccount` · `source_account` | `uid, installation_uid, operating_company_uid, adapter_key, account_key_digest, masked_account_label, currency_code, state, version, created_at`. UQ `(installation_uid, adapter_key, account_key_digest)`. For the file pilot derive an account fingerprint from the approved account identity using connector-owned keyed hashing. Encrypt any source identifier needed for later use. |
+| `SourceConnection` · `source_connection` | `uid, source_account_uid, operating_company_uid, owner_actor_uid, generation, state, version, opened_at, closed_at?`. UQ `(source_account_uid, operating_company_uid, owner_actor_uid)`. States `opening, active, closing, closed`. A file connection is an explicitly authorized upload session with no bank credential. Use generation 1 on first open and increment only after the prior generation closes. |
+| `GrantDelivery` · `grant_delivery` | `uid, connection_uid, generation, binding_key, binding_generation, destination_release_uid, destination_workload_uid, open_operation_uid, close_operation_uid, state, updated_at`. UQ on connection, grant generation, binding key, binding generation and destination release. Persist delivery intent before sending open. Track `open_pending, open_ack, close_pending, close_ack` across retries. |
+| `StatementImport` · `statement_import` | `uid, source_account_uid, created_by_uid, sha256, adapter_version, format, state, account_validation, attempt_uid, lease_until?, row_count, booking_from?, booking_through?, diagnostics, created_at, purge_after`. UQ `(source_account_uid, sha256)`. States `staging, ready, rejected, purged`. Account validation records `identifier_match` or `operator_attested`. Accepted evidence is immutable. Keep the digest and outcome after purge. |
+| `StatementEntry` · `statement_entry` | `uid, statement_uid, row_locator, evidence_sha256, normalized_payload, booking_status, booked_on?, created_at`. UQ `(statement_uid, row_locator)`. Row locator is the adapter-defined 1-based transaction ordinal in the accepted file. Store one row per booking. Use date and ordinal indexes for paging. |
+| `ConnectorOperation` · `connector_operation` | `uid, installation_uid, actor_uid, operation, request_uid, request_sha256, subject_uid?, state, created_at, completed_at?`. UQ `(installation_uid, actor_uid, operation, request_uid)`. Retrying an open or disconnect resumes the original action. A changed digest with the same request UID conflicts. |
 
-Finance gives each accepted movement a stable internal UUID. Scope a stable
-upstream transaction ID by adapter, installation, and source account. A file
-digest plus a stable row locator makes re-importing the exact file idempotent.
-For overlapping exports and provider migrations, use account, dates, signed
-amount, currency and reference as duplicate candidates. Two legitimate
-movements can share these fields, so require review for ambiguous cases.
-Preserve source aliases on the same Finance movement when a reviewer confirms
-a cross-provider match. Store enough evidence to trace the match to either
-source and to distinguish a bank correction from a duplicate delivery.
+For the pilot, a connector provisioning command creates the installation and
+source account for the verified operating company. Its input contains the
+expected account identifier and currency and arrives through private standard
+input. Finance's operator selects that source account from an authorized
+listing and confirms its mapping to the canonical `BankAccount`. An export
+with an account identifier must match the provisioned account. When an
+accepted profile omits it, require the operator to explicitly confirm the
+single-account export and record that attestation on the import.
 
-## Reconciliation and write safety
+The upload path streams and hashes original bytes into a private temporary
+file, then validates and stages bounded rows. Mark ready only after the full
+parse succeeds. Remove temporary files after success or rejection and clean
+up abandoned temporaries when recovering expired leases.
+The pilot accepts at most 10 MiB and 10,000 rows per file. File format and
+explicit selected account are required. A failed or interrupted upload has
+no previewable rows. A retry can take over after the prior staging lease
+expires, clear its incomplete observations, and verify its attempt UID
+before marking ready. Identical retries return the account-scoped import
+outcome without a second set of observations. Report parse errors by code
+and row locator. Strip raw values from diagnostics.
 
-Resolve the mapped operating company and payer using known bank-account
-aliases, structured references and invoice identifiers. Treat names and
-free-text similarities as evidence for review. Return candidate invoices
-with their current versions and outstanding amounts. Support full, partial
-and combined payments, unmatched credits, overpayments, refunds and
-reversals. Show the exact allocation and leave any unmatched remainder
-unallocated. A name, amount, or date alone cannot authorize a posting.
+Discard raw upload bytes after parsing. In the pilot, purge normalized
+connector observations 30 days after import, and expire review claims
+within 15 minutes. Finance retains accepted evidence under its own
+retention rules. Expired evidence requires a fresh upload and review.
+Rehydrating a purged import uses the same account, digest and row locator.
+Require an explicit re-upload and the original adapter profile. Finance
+recognizes the same source identity.
 
-Require an explicit reviewed decision for posting or allocating in the pilot.
-Scope consent and review evidence to the verified actor, Environment, account,
-installation, Finance release, operation, exact reviewed entries, and grant
-generation. Finance rechecks account mapping, invoice versions and balances,
-actor permissions, policy, duplicate identity and grant at commit. Use Finance
-owner-authored transaction plans so source uniqueness, recorded payment,
-allocation, ledger and audit commit together. If a first implementation
-needs separate stages, give each its own review and replay boundary. Reuse
-the existing Finance posting and reversal rules. Read saved state after an
-uncertain request before retrying. [Finance API ADR](https://github.com/MainSequenceCorp/MainSequenceCRMAPI/blob/main/engineering/finance/adr/0001-finance-api.md)
+```mermaid
+erDiagram
+    INSTALLATION ||--o{ SOURCE_ACCOUNT : registers
+    SOURCE_ACCOUNT ||--o{ SOURCE_CONNECTION : authorizes
+    SOURCE_ACCOUNT ||--o{ STATEMENT_IMPORT : receives
+    STATEMENT_IMPORT ||--o{ STATEMENT_ENTRY : stages
+    SOURCE_CONNECTION ||--o{ GRANT_DELIVERY : records
+    INSTALLATION ||--o{ CONNECTOR_OPERATION : scopes
+    INSTALLATION {
+        uuid uid PK
+        uuid environment_uid
+    }
+    SOURCE_ACCOUNT {
+        uuid uid PK
+        uuid installation_uid FK
+        string adapter_key
+        string account_key_digest
+    }
+    SOURCE_CONNECTION {
+        uuid uid PK
+        uuid source_account_uid FK
+        int generation
+        string state
+    }
+    GRANT_DELIVERY {
+        uuid uid PK
+        uuid connection_uid FK
+        int generation
+        uuid destination_release_uid
+    }
+    STATEMENT_IMPORT {
+        uuid uid PK
+        uuid source_account_uid FK
+        string sha256
+    }
+    STATEMENT_ENTRY {
+        uuid uid PK
+        uuid statement_uid FK
+        int row_locator
+        string evidence_sha256
+    }
+```
 
-Revoking a live grant stops new reads and closes its Finance write fence for
-that generation. Finance validates the fence in the governed transaction on
-the same DataSource as its writes. Persist closure until Finance acknowledges
-it before reporting completion. Previously accepted Finance history remains
-available. Reauthorization cannot resume an old review or alias a different
-account automatically.
+### ERP Finance tables
 
-## Sequence and acceptance
+Use namespace `erp-finance`, physical prefix `erp_finance__` and logical
+IDs `erp_finance.<suffix>`. Extend the existing Finance migration provider.
 
-1. Define the normalized schema and conformance fixtures. Build the optional
-   Erste pilot helper for a confirmed George Business CSV or JSON layout.
-   Start with synthetic or redacted fixtures. Inspect the authorized account's
-   actual export fields, separators, and bulk-order detail before using it as
-   pilot evidence. [George Business export guide](https://www.sparkasse.at/en/george-help/george-business/transactions-and-search/print-and-export/print---export-search-results)
-2. Verify independent BankingConnectors, ERP Settings and Finance processes
-   on ready private MetaTables SQLite. Exercise exact-file replay, overlapping
-   statements, legitimate identical movements, stale reviews, partial and
-   combined payments, unmatched funds, reversals, and failed transaction
-   rollback. Check explicit audit links and invoice balances. Verify that
-   Finance still invoices normally with BankingConnectors absent or disabled.
-3. Add a second adapter with a different fixture format or provider sandbox.
-   Run the same contract suite. Demonstrate switching or overlapping adapters
-   on the same confirmed account without creating duplicate movements or
-   changing invoice matching code.
-4. Evaluate accounts-only synchronization for the same account once the
-   file pilot is proven. Candidates from the discussion are Enable Banking,
-   finAPI, or an approved direct bank API. Check real account coverage,
-   consent renewal, available history, customer-account terms and economics
-   before provider selection or rollout. Customer onboarding is a separate
-   decision from the own-account pilot. [Enable Banking account information](https://enablebanking.com/accounts-api/) · [finAPI Access documentation](https://documentation.finapi.io/access)
+| Model and table suffix | Required fields and constraints |
+| --- | --- |
+| `BankAccount` · `bank_account` | `uid, environment_uid, operating_company_uid, currency_uid, account_fingerprint, masked_label, state, version, intake_version`. UQ `(environment_uid, account_fingerprint, currency_uid)` in the pilot. One account and currency has one owning company. Increment `intake_version` on writes that affect duplicate candidates and alias decisions. |
+| `BankSourceAccountMap` · `bank_source_account_map` | `uid, environment_uid, installation_uid, source_account_uid, bank_account_uid, state, version, changed_by_uid, updated_at`. UQ `(environment_uid, installation_uid, source_account_uid)`. Retain mapping changes in Finance audit. Closing a map keeps history. Retargeting an account requires a new reviewed mapping and invalidates outstanding reviews. |
+| `BankCounterpartyAlias` · `bank_counterparty_alias` | `uid, environment_uid, operating_company_uid, account_fingerprint, party_uid, state, version, approved_by_uid, approved_at`. UQ `(environment_uid, operating_company_uid, account_fingerprint)`. Only explicit review can establish an alias. A conflicting alias goes to review. |
+| `BankMovement` · `bank_movement` | `uid, bank_account_uid, currency_uid?, currency_code, booking_date, value_date?, signed_amount, party_uid?, payment_uid?, reverses_movement_uid?, state, accepted_evidence, evidence_sha256, version, accepted_at, accepted_by_uid`. States `needs_review, unmatched, reconciled, reversal_review`. Store the approved references, counterparty label and fingerprint needed for later Finance review. Nullable currency UID supports unmapped currency codes. Unique nullable `payment_uid` prevents linking one Payment to two movements. Index `(bank_account_uid, booking_date, currency_code, signed_amount)`. |
+| `BankMovementSource` · `bank_movement_source` | `uid, movement_uid, environment_uid, installation_uid, adapter_key, source_account_uid, identity_kind, identity_digest, statement_uid?, row_locator?, evidence_sha256, accepted_at`. UQ `(environment_uid, installation_uid, adapter_key, source_account_uid, identity_kind, identity_digest)`. Many source aliases can identify the same movement. Keep the accepted evidence digest when a provider reports a correction. |
+| `BankReview` · `bank_review` | `uid, kind, environment_uid, actor_uid, bank_account_uid, evidence_sha256, account_intake_version, proposed_action_set, candidate_snapshot, expires_at, used_at?`. For `connector_intake` require `binding_key, binding_generation, source_account_uid, map_uid, map_version`. For `saved_movement` require `movement_uid, movement_version`. Snapshot captures the identity, versions and balances shown to the reviewer. |
+| `BankIntakeOperation` · `bank_intake_operation` | `uid, environment_uid, actor_uid, operation, request_uid, request_sha256, result, completed_at`. UQ `(environment_uid, actor_uid, operation, request_uid)`. Save result in the same transaction as the effect. Replays return existing record IDs and status. |
+| `BankGrantFence` · `bank_grant_fence` | `uid, environment_uid, installation_uid, binding_key, binding_generation, connection_uid, operating_company_uid, source_account_uid, actor_uid, generation, state, updated_at`. UQ on Environment, installation, binding key, binding generation and connection. Store the highest observed grant generation and its `open` or `closed` state. A closed tombstone fences any late open for that generation. |
+
+Reuse Base's operating companies, parties and currencies. Reuse Finance's
+`Invoice`, `Payment`, `Allocation`, `Posting` and `AuditEvent`. Bank
+movements preserve evidence. Payment remains the accounting aggregate.
+Invoice settlement continues to follow posted allocations and remaining
+balance. Finance's current route permissions are module-wide, so banking
+admission must enforce a company scope explicitly before returning source
+accounts, invoices, parties or operations. A pilot provisioning policy
+limits the installation to the verified operating company. A later rollout
+must prove membership and workload isolation for every configured company.
+[Finance API ADR](https://github.com/MainSequenceCorp/MainSequenceCRMAPI/blob/main/engineering/finance/adr/0001-finance-api.md)
+
+```mermaid
+erDiagram
+    OPERATING_COMPANY ||--o{ BANK_ACCOUNT : owns
+    OPERATING_COMPANY ||--o{ BANK_COUNTERPARTY_ALIAS : scopes
+    PARTY ||--o{ BANK_COUNTERPARTY_ALIAS : identifies
+    BANK_ACCOUNT ||--o{ BANK_SOURCE_ACCOUNT_MAP : receives
+    BANK_ACCOUNT ||--o{ BANK_MOVEMENT : records
+    BANK_MOVEMENT ||--o{ BANK_MOVEMENT_SOURCE : traces
+    BANK_SOURCE_ACCOUNT_MAP ||--o{ BANK_REVIEW : scopes
+    BANK_MOVEMENT o|--o| PAYMENT : reconciles
+    PAYMENT ||--o{ ALLOCATION : funds
+    INVOICE ||--o{ ALLOCATION : receives
+    BANK_ACCOUNT {
+        uuid uid PK
+        uuid operating_company_uid
+        int version
+        int intake_version
+    }
+    BANK_SOURCE_ACCOUNT_MAP {
+        uuid uid PK
+        uuid bank_account_uid FK
+        uuid installation_uid
+        uuid source_account_uid
+        int version
+    }
+    BANK_MOVEMENT {
+        uuid uid PK
+        uuid bank_account_uid FK
+        uuid payment_uid FK
+        uuid reverses_movement_uid FK
+        string signed_amount
+        string state
+    }
+    BANK_MOVEMENT_SOURCE {
+        uuid uid PK
+        uuid movement_uid FK
+        string identity_kind
+        string identity_digest
+    }
+```
+
+## Adapter and evidence contract
+
+`BankAdapterV1` declares `adapter_key, adapter_version, input_kinds` and
+implements `parse_statement(input, selected_source_account)` for files, or
+`list_accounts(connection)` and `read_transactions(account, from, through, cursor, limit)`
+for read-only API adapters. Each yields `NormalizedTransactionV1`.
+The service owns request authorization, paging, claims and persistence.
+
+```json
+{
+  "schema_version": 1,
+  "source_account_uid": "00000000-0000-4000-8000-000000000002",
+  "source_identity": {
+    "kind": "statement_row",
+    "statement_sha256": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+    "row_locator": 17
+  },
+  "booking_status": "booked",
+  "booking_date": "2026-11-17",
+  "value_date": "2026-11-17",
+  "signed_amount": "150.00",
+  "currency_code": "EUR",
+  "end_to_end_reference": "INV-1042",
+  "structured_reference": null,
+  "remittance_text": "Invoice INV-1042",
+  "counterparty": {
+    "display_name": "Example Customer",
+    "account_fingerprint": null
+  },
+  "correction": null
+}
+```
+
+- Credits are positive and debits negative. Decimal text is finite, nonzero,
+  and uses no exponent or binary floating point. Normalize insignificant
+  trailing zeros in the evidence hash. Require a booking date on booked rows.
+  Pending rows cannot be accepted as settled movements. Preserve the value
+  date separately. Finance validates currency precision before posting.
+- `source_identity` is a tagged union. Files use `(statement_sha256, row_locator)`.
+  An API adapter can supply `{kind: provider_transaction, upstream_id}` only for
+  IDs verified stable for a booked transaction within that source account.
+  Source alias identity and normalized evidence have separate SHA-256 digests,
+  computed over deterministic canonical UTF-8 JSON with sorted keys and fixed
+  field encodings. Same source alias plus changed evidence opens a correction
+  review and preserves the original posting.
+- Keep structured payment references, source end-to-end references and
+  free-text remittance separate. Optional correction evidence names the
+  correction kind and the original source identity when known. Return masked
+  account labels and review fields to the browser. No raw statement, full
+  account identifiers, provider tokens or session data appear in responses or logs.
+- The Erste adapter accepts one fixture-backed single-account JSON profile.
+  Before writing the field map, obtain an authorized redacted example with the
+  selected columns, dates, signs, references and bulk-order options. Record
+  the exact accepted layout and parser version in a fixture manifest. Fail
+  closed for unknown layouts, a declared account mismatch, or bulk summaries
+  that lack individually identifiable bookings. Keep a separate warning
+  when a supported layout lacks an optional field. [George Business export guide](https://www.sparkasse.at/en/george-help/george-business/transactions-and-search/print-and-export/print---export-search-results)
+
+## HTTP and user workflow
+
+Use the shared ERP `erp.connector@v1` and `erp.intake@v1` envelopes. The
+following are the banking-specific v1 routes and payloads proposed for the
+pilot. Cap preview and resolve at 50 entries. Commit one movement per
+request. One movement can allocate to multiple invoices. Preview sorts by
+original row ordinal. The opaque cursor binds the statement, actor,
+connection, grant generation and next row ordinal.
+
+| Service and route | Request and result |
+| --- | --- |
+| Connector `GET /api/connector/v1/manifest/` | Declares connector `banking`, contracts, `banking.transactions`, supported adapters and `statement_upload` mode. |
+| Connector `GET /api/connector/v1/connections/` | Lists the verified person's mapped and authorized connection states, including pending disconnect. |
+| Connector `GET /api/connector/v1/banking/source-accounts/` | Lists provisioned source account UIDs, masked labels, adapter and currency for the admitted company. Supports Finance source mapping before a file connection exists. |
+| Connector `POST /api/connector/v1/connections/` | `{binding_key, source_account_uid, request_uid}`. Confirms the Finance mapping and file access, then opens the exact Finance grant fence. Return connection UID and state. |
+| Connector `POST /api/connector/v1/banking/statements/` | Multipart `connection_uid, adapter_key, file, confirm_account?`. Return `{statement_uid, state, row_count, booking_from, booking_through, diagnostics}`. `GET …/statements/{uid}/` recovers status when the UID is known. Re-upload the same bytes for the same account after a lost initial response. |
+| Connector `POST /api/connector/v1/sources/banking.transactions/preview/` | `{binding_key, connection_uid, statement_uid, cursor?, limit}`. Returns reviewable normalized row summaries and per-row resolve and commit claims with separate purposes and bounded permitted action sets. |
+| Connector `POST /api/connector/v1/claims/redeem/` | Exact authorized Finance workload sends `{claim, purpose, expected_actor_uid}`. Finance derives the actor from the verified person's request. Connector checks the authenticated workload and compares the actor to the claim before returning scoped canonical evidence and digest. |
+| Connector `POST /api/connector/v1/connections/{uid}/disconnect/` | Owner sends `{request_uid, expected_generation}`. Returns pending or closed status. Client polls connections after an ambiguous response. |
+| Finance `GET/POST /api/finance/v1/bank-accounts/` and `GET/PUT /api/finance/v1/bank-accounts/{uid}/source-mappings/` | List or create a company account and save versioned connector source mappings. Use masked labels, `expected_version` on mapping changes and scoped source IDs. |
+| Finance `GET /api/finance/v1/intake/` and `POST /api/finance/v1/intake/resolve/` | Report supported workflow and actions. Resolve `{binding_key, claims[]}` to rows with `review_uid, outcome, allowed_actions, mapping_version, expires_at` and candidate parties, movements, Payments and invoices. Candidates contain record UID, version, matching evidence and balance where applicable. Unmapped and already recorded rows may return an outcome without a review. |
+| Finance `POST /api/finance/v1/intake/commit/` | `{request_uid, commit_claim, review_uid, action, expected_mapping_version, party_uid?, target_movement_uid?, target_payment_uid?, separate_movement_reason?, allocations:[{invoice_uid, expected_version, amount}]}`. Return `{movement_uid, outcome, payment_uid?, allocation_uids, unallocated_amount?}`. |
+| Finance `GET /api/finance/v1/intake/operations/{request_uid}/` | Read the verified actor's saved intake result for lost responses and safe retries. |
+| Finance `GET /api/finance/v1/bank-movements/` | Paginate accepted evidence by company, account, period and state. |
+| Finance `POST /api/finance/v1/bank-movements/{uid}/reconciliation/reviews/` and `POST …/reconciliation/` | The reviews route prepares a Finance-owned review over saved evidence. Commit takes the review UID, expected movement version, action, request UID and reviewed party/payment or allocations. This workflow remains available with the connector disabled. |
+| Finance `POST /api/finance/v1/bank-movements/{uid}/counterparty-alias/` | `{party_uid, expected_movement_version, request_uid}`. Under `finance.configure`, save an explicitly reviewed company alias from the movement's existing account fingerprint. Return `409` on conflicting ownership. |
+| Finance `POST /api/finance/v1/intake/grant-fences/` | Connector workload only. Receives `{operation_uid, binding_key, binding_generation, installation_uid, connection_uid, source_account_uid, generation, actor_uid, action}`. Resolve company from verified binding and source mapping. Return the idempotent open or close result. |
+
+Review outcomes include `unmapped_account`, `already_recorded`,
+`duplicate_candidate`, `needs_party`, `no_invoice`, `eligible` and
+`manual_review`. Use `403` for denied operations, `404` for inaccessible
+records, `409` for stale reviews, changed mappings, request conflicts,
+retired bindings and closed grants, `422` for invalid statements and
+unsupported actions, and `503` for unavailable connector calls.
+
+The Finance screen offers an account selector and mapping status, upload
+and validation summary, bank movement queue, and a review drawer with
+source evidence, candidate parties and invoices, remaining balance and
+allocation amounts. Use `finance.configure` for account and mapping
+management, `finance.read` for review and browsing, `finance.write` for
+recording evidence and linking, and `finance.post` for posting or allocating,
+with company admission on every operation.
+
+```mermaid
+sequenceDiagram
+    actor Operator
+    participant Settings as ERP Settings and Registry
+    participant Connector as BankingConnectors
+    participant Finance as ERP Finance
+    participant DB as Governed Finance DataSource
+    Operator->>Settings: Enable published Finance binding
+    Operator->>Finance: Confirm company account mapping
+    Operator->>Connector: Open file connection
+    Connector->>Finance: Open fenced grant for registered binding
+    Finance->>DB: Persist open generation
+    Operator->>Connector: Upload Erste JSON and preview rows
+    Connector-->>Operator: Normalized summaries and scoped claims
+    Operator->>Finance: Resolve row claim
+    Finance->>Connector: Redeem resolve claim as Finance workload
+    Finance-->>Operator: Review IDs, candidates, versions and balances
+    Operator->>Finance: Confirm one action with request UID
+    Finance->>Connector: Redeem commit claim and compare evidence digest
+    Finance->>DB: Guard policy, binding, grant, mapping, identity and balances
+    Finance->>DB: Commit movement, source, accounting effects and audit atomically
+    Finance-->>Operator: Saved movement and accounting IDs
+```
+
+## Reconciliation and transaction rules
+
+1. **Resolve source identity first.** An existing exact source alias and
+   evidence digest returns the saved movement. A different partner adapter
+   receives its own aliases for the same canonical bank account. Account,
+   signed amount, currency, booking date and structured references generate
+   possible duplicates. They never form a unique key. A reviewer either
+   attaches the new source alias to the existing movement or confirms a
+   separate movement with a recorded reason. Guard the account's
+   `intake_version` in the write to detect newly accepted duplicates between
+   preview and commit.
+2. **Resolve party and invoices.** Rank exact reviewed counterparty aliases,
+   structured payment references and exact invoice identifiers as separate
+   evidence. Names, free text, date and amount can suggest candidates.
+   Conflicting candidates require manual review. Candidate invoices must
+   be posted and match company, party, kind and currency. Return their
+   current versions, due dates and unallocated balances.
+3. **Apply an explicit action.** `record_evidence` saves a booked movement
+   without posting. `link_duplicate` attaches a source alias, without
+   making a payment. `link_existing_payment` requires a reviewed posted
+   Payment with compatible direction, exact total, company, party and
+   currency, and no existing bank movement link. It emits no new postings
+   and requires an empty allocations list.
+   `post_customer_receipt` requires a booked credit, identified customer and
+   supported company currency. Use the existing Finance exact-decimal rules
+   and apply only the reviewed allocations. Duplicate invoice IDs, negative
+   amounts, cross-company or cross-currency allocations, and over-allocation
+   are invalid. For a EUR 150 credit, EUR 100 to one invoice and EUR 30 to
+   another leaves EUR 20 available for later allocation through the
+   existing Finance payment allocation workflow.
+4. **Commit once in Finance.** Bind the claims to actor, Environment,
+   installation, exact Finance release, binding and binding generation,
+   connection, source account, grant generation, purpose, permitted
+   actions, evidence digest and expiry. Redeem with the authorized workload.
+   Recheck the selected action and fresh review, actor permission and
+   company, active policy and exact binding, grant, mapping, account
+   version, source alias, invoice and payment versions, and balances.
+   Reuse Finance's existing validation and extract Finance-owned statement
+   plans for creation, posting and allocation. Current route methods
+   transact separately. Compose their plans in one governed Finance
+   transaction with movement, source alias, existing audit and the
+   operation result. Order locks consistently and fence invoice writes by
+   version. A failed guarded step rolls back every effect.
+5. **Recover by operation.** Compare the canonical request digest against
+   the stored result for the same actor, Environment, route and request UID.
+   Same request returns the previous outcome. A changed request with the
+   same UID returns `409 request_conflict`. Look up the saved result before
+   retrying after a timeout. Concurrent different requests for the same
+   source resolve to its saved movement or require a fresh review.
+6. **Handle exceptional bookings.** An unknown payer or unsupported currency
+   leaves accepted evidence in review. A known payer without a linked
+   Payment is `unmatched`. A movement with a reviewed Payment link is
+   `reconciled`, with invoice allocations and any unallocated balance shown
+   separately. A reversal is a separate booked movement with an optional
+   reviewed link to its original. Preserve that
+   evidence and the original allocations. Finance's existing void requires
+   removing active allocations first. Reuse those explicit reversal flows
+   under Finance permissions. A negative or partial reversal never becomes
+   a positive customer Payment or triggers an automatic void.
+
+## Disconnect and registration changes
+
+The connector durably changes `active → closing` before sending close. It
+stops reads and claim issuance and rejects stale attempts. Finance serializes
+close with commits on the same governed lock, recording a closed tombstone
+even when open has yet to arrive. Connector recovery retries every persisted
+delivery intent, including unacknowledged opens, using the original target
+and operation UID. Owner disconnect can finish after module disablement
+or binding retirement. Cleanup authority can close only the original
+generation. It cannot open a fence or authorize new work.
+
+```mermaid
+sequenceDiagram
+    actor Operator
+    participant Connector as BankingConnectors
+    participant Finance as ERP Finance
+    participant DB as Governed Finance DataSource
+    Operator->>Connector: Disconnect current generation
+    Connector->>Connector: Persist closing and stop reads and claims
+    Connector->>Finance: Close exact original binding and generation
+    Finance->>DB: Take write lock and record closed tombstone
+    DB-->>Finance: Durable close
+    Finance-->>Connector: Idempotent acknowledgement
+    Connector->>Connector: Persist delivery closure
+    Connector-->>Operator: Disconnected
+```
+
+Report pending until Finance acknowledges all required closes. If a commit
+wins the lock it may complete before closure. After acknowledgement no
+previous grant or review can commit. Reconnection increments generation.
+Retargeted registry bindings start with a fresh binding generation and
+separate activation. Existing movements, invoices and posted payments
+remain Finance records.
+
+## Phase 2 · Read-only providers
+
+Reuse `SourceAccount`, `SourceConnection`, Finance account mapping and source
+aliases. Add connector-owned `ProviderAuthorizationAttempt` (UID, owner,
+scope, expected generation, state digest, expiry, used time),
+`ProviderCredential` (connection UID, generation, key ID, encrypted provider
+credential, expiry, revocation status), and `SyncCheckpoint` (source account,
+adapter, cursor, booked-through date, version). Keep encryption keys outside
+the credential table. Add a connector-owned `SyncRun` with the source account,
+requested coverage, operation UID, state, failure and observed coverage.
+Store API observations under the run with their stable source IDs and row
+evidence. Commit received observations and the checkpoint atomically in the
+connector store. Page with opaque cursors, bounded overlap and explicit
+backfill. Finance review and accounting use the same intake contract.
+
+Evaluate direct bank account access, Enable Banking or finAPI using the
+same already-mapped account. Prove bank coverage, consent renewal,
+pagination, stable transaction identifiers and duplicate handling before
+provider selection. Customer-account onboarding and access terms require
+separate approval. [Enable Banking accounts API](https://enablebanking.com/accounts-api/) · [finAPI Access](https://documentation.finapi.io/access)
+
+## Implementation checklist
+
+- [ ] **B01 · Contracts.** Add connector and Finance v1 models, JSON Schema
+  and fixtures, capability manifest, canonical digest fixtures and signed
+  decimal/date validation. Reject unsupported capabilities, cross-scope
+  claims, altered evidence, wrong purpose and expiry.
+- [ ] **B02 · Schema.** Add the connector and Finance models above, Alembic
+  revisions, logical IDs, labels and column metadata. Verify schema and
+  catalog locally on the intended private MetaTables SQLite DataSources.
+  Prove that Finance policy, grant fences and accounting use one DataSource.
+- [ ] **B03 · Erste adapter.** Capture and redact the selected account's
+  actual JSON export, write the versioned field map and fixtures, and show
+  coverage for account validation, booking dates, opposite signs, missing
+  identifiers, overlapping exports, duplicate-looking real rows and bulk
+  orders. Test that raw upload bytes are discarded.
+- [ ] **B04 · Upload and review claims.** Implement file connections,
+  statement ingestion, bounded replay and paging. Test identical restart
+  retries, bad format, oversized file, partial parse, stale grant and
+  rehydration of a purged import.
+- [ ] **B05 · Registry and Settings.** Implement or use the ERP runtime YAML
+  registration from ADR 0002's registry extension. Register the exact
+  local banking release and binding, verify wrong-Environment denial,
+  exercise activation and connection separately and prove that ERP Finance
+  works with no connector configured.
+- [ ] **B06 · Finance account and review UI.** Add account and source mapping,
+  party-alias review, bank movement queue and the explicit allocation
+  drawer. Test actor and company isolation, rejected remapping, unknown
+  payer, no invoice, unmatched movement and diagnostics. Document the
+  Finance workflow in ERP's user guide.
+- [ ] **B07 · Atomic reconciliation.** Implement evidence-only acceptance,
+  duplicate linking, existing payment linking and receipt posting. Prove
+  full, partial, combined and excess payments, same-key replay, cross-source
+  duplicate review, reversals as evidence, stale versions, atomic rollback,
+  and lost-response recovery. Verify journal entries and invoice balances.
+- [ ] **B08 · Disconnect.** Implement durable original-target delivery
+  state and Finance fences. Test commit-before-close, close-before-commit,
+  close-before-open, outage and restart, late open, old review after
+  reconnect and registry replacement.
+- [ ] **B09 · Portability.** Add a separately specified reference CSV
+  adapter and fixture for the same transactions. Run both adapters through
+  the same Finance code and demonstrate that overlapping evidence attaches
+  to existing movements without creating another payment.
+- [ ] **B10 · Local pilot sign-off.** Run the ERP site, ERP API and connector
+  against verified local MetaTables SQLite. Record the redacted upload,
+  reviewed allocations, invoice balances, explicit recovery and retirement
+  evidence. Obtain approval before any hosted release or real-account rollout.
+- [ ] **B11 · Read-only API follow-up.** Implement one approved live provider
+  adapter and its consent, credential, sync run, checkpoint and revocation
+  models. Verify local sandbox or approved own-account access and prove
+  provider migration using the same canonical bank account.
