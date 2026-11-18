@@ -32,7 +32,7 @@ flowchart LR
     Other["Other bank file or accounts API"] --> Adapter["Additional adapter"]
     Erste --> Connector["BankingConnectors API and private evidence"]
     Adapter --> Connector
-    Registry["ERP runtime YAML and Shared Settings"] --> Connector
+    Registry["ERP registry owns the connector installation"] -->|"Approved API release and installation identity"| Connector
     Registry --> Finance["ERP Finance intake and reconciliation"]
     Connector -->|"Normalized evidence and scoped claims"| Finance
     Finance --> Ledger["Existing invoices, payments, allocations and postings"]
@@ -41,15 +41,20 @@ flowchart LR
 
 ## ERP registration and repository layout
 
-The ERP registry publishes an Environment-scoped `connectors.yaml` at runtime.
-Use the `banking` connector key, its exact Main Sequence FastAPI
-`ResourceRelease` UID and stable installation UID, `erp.connector@v1`, and
-the `finance.banking-transactions` binding to `banking.transactions` and
-the `bank-reconciliation` workflow. Add a compatible installation through
-runtime publication once the workflow exists. Shared ERP Settings enables
-the binding separately. The API release and installation stay configured
-when it is disabled. The ERP build requires no banking release, and the
-normal Finance routes work with an empty registry.
+**ERP owns connector installation.** An installation identifies one approved
+connector API in an Organization Environment. The ERP registration tooling
+assigns the stable `installation_uid` and records the exact Main Sequence
+FastAPI `ResourceRelease` UID in the Environment's runtime `connectors.yaml`.
+The published registry owns install and retire decisions. Shared ERP Settings
+enables individual workflow bindings. BankingConnectors references the
+ERP-issued installation UID to scope accounts, grants and evidence.
+
+Register `banking` with `erp.connector@v1` and bind
+`finance.banking-transactions` to the `banking.transactions` capability and
+the `bank-reconciliation` workflow. Add a compatible connector through
+runtime publication once the workflow exists. The API release and
+installation stay configured when their binding is disabled. The ERP build
+requires no banking release, and Finance works with an empty registry.
 
 ```yaml
 schema_version: 1
@@ -67,8 +72,24 @@ bindings:
     workflow: bank-reconciliation
 ```
 
-These UUIDs are placeholders. The runtime publisher validates the actual
-release, workload, manifest and Environment before serving the binding.
+These UUIDs are placeholders. ERP's runtime publisher validates the actual
+release, workload, manifest and Environment before serving the binding. It
+can check the manifest before any account or connection exists.
+
+### Adding a connector or a bank adapter
+
+| Change | How to ship it | ERP effect |
+| --- | --- | --- |
+| Install BankingConnectors or another external ERP connector | Deploy its FastAPI release. Scaffold and publish one ERP registry entry for that release and its supported bindings. Enable the workflow in Shared Settings. | A new runtime registration for an existing workflow requires no ERP rebuild or redeployment. |
+| Add Erste, a second bank file format, or a read-only provider to BankingConnectors | Implement `BankAdapterV1`, add the adapter key and factory to `src/banking_connectors/adapters/registry.py`, add conformance fixtures, and release a compatible BankingConnectors revision. | The existing ERP registration and Finance workflow cover the added adapter. Source account setup happens in BankingConnectors. Finance approves each new source mapping. |
+| Add a new ERP business workflow | Implement the owning module's permissions, review and writes, then publish a binding to its supported contract. | Release ERP when it needs new workflow behavior. |
+
+The connector adapter registry is an explicit allowlist shipped with the
+connector code. The manifest reports its supported adapter keys, versions
+and modes. A source account selects an adapter by key. Route reads through
+that account's stored key and verify the selected adapter supports the
+requested operation. ERP YAML points to connector APIs and workflow
+bindings. It carries no adapter import paths or executable code.
 
 | Repository | Implementation location and owner |
 | --- | --- |
@@ -96,23 +117,28 @@ service. Cross-service IDs are validated references.
 
 Use namespace `banking-connectors`, physical prefix `banking_connectors__` and
 logical IDs `banking_connectors.<suffix>`. The connector workload owns writes.
+There is no connector-owned `Installation` table. Scope records using the
+verified Environment and the ERP-owned installation reference. The shared
+ERP admission response authorizes the exact installation, release and
+workflow for the requested operation. A stored installation UID or a UID
+supplied by a caller carries no admission authority.
 
 | Model and table suffix | Required fields and constraints |
 | --- | --- |
-| `Installation` · `installation` | `uid, environment_uid, state, created_at`. The public UID is the one registered in ERP Settings. A retired installation serves lifecycle recovery for previously issued grants. |
-| `SourceAccount` · `source_account` | `uid, installation_uid, operating_company_uid, adapter_key, account_key_digest, masked_account_label, currency_code, state, version, created_at`. UQ `(installation_uid, adapter_key, account_key_digest)`. For the file pilot derive an account fingerprint from the approved account identity using connector-owned keyed hashing. Encrypt any source identifier needed for later use. |
+| `SourceAccount` · `source_account` | `uid, environment_uid, installation_uid, operating_company_uid, adapter_key, account_key_digest, masked_account_label, currency_code, state, version, created_at`. UQ `(environment_uid, installation_uid, adapter_key, account_key_digest)`. `installation_uid` references the ERP registry across the service boundary. For the file pilot derive an account fingerprint from the approved account identity using connector-owned keyed hashing. Encrypt any source identifier needed for later use. |
 | `SourceConnection` · `source_connection` | `uid, source_account_uid, operating_company_uid, owner_actor_uid, generation, state, version, opened_at, closed_at?`. UQ `(source_account_uid, operating_company_uid, owner_actor_uid)`. States `opening, active, closing, closed`. A file connection is an explicitly authorized upload session with no bank credential. Use generation 1 on first open and increment only after the prior generation closes. |
 | `GrantDelivery` · `grant_delivery` | `uid, connection_uid, generation, binding_key, binding_generation, destination_release_uid, destination_workload_uid, open_operation_uid, close_operation_uid, state, updated_at`. UQ on connection, grant generation, binding key, binding generation and destination release. Persist delivery intent before sending open. Track `open_pending, open_ack, close_pending, close_ack` across retries. |
 | `StatementImport` · `statement_import` | `uid, source_account_uid, created_by_uid, sha256, adapter_version, format, state, account_validation, attempt_uid, lease_until?, row_count, booking_from?, booking_through?, diagnostics, created_at, purge_after`. UQ `(source_account_uid, sha256)`. States `staging, ready, rejected, purged`. Account validation records `identifier_match` or `operator_attested`. Accepted evidence is immutable. Keep the digest and outcome after purge. |
 | `StatementEntry` · `statement_entry` | `uid, statement_uid, row_locator, evidence_sha256, normalized_payload, booking_status, booked_on?, created_at`. UQ `(statement_uid, row_locator)`. Row locator is the adapter-defined 1-based transaction ordinal in the accepted file. Store one row per booking. Use date and ordinal indexes for paging. |
-| `ConnectorOperation` · `connector_operation` | `uid, installation_uid, actor_uid, operation, request_uid, request_sha256, subject_uid?, state, created_at, completed_at?`. UQ `(installation_uid, actor_uid, operation, request_uid)`. Retrying an open or disconnect resumes the original action. A changed digest with the same request UID conflicts. |
+| `ConnectorOperation` · `connector_operation` | `uid, environment_uid, installation_uid, actor_uid, operation, request_uid, request_sha256, connection_uid?, state, created_at, completed_at?`. UQ `(environment_uid, installation_uid, actor_uid, operation, request_uid)`. Retrying an open or disconnect resumes the original action. A changed digest with the same request UID conflicts. |
 
-For the pilot, a connector provisioning command creates the installation and
-source account for the verified operating company. Its input contains the
-expected account identifier and currency and arrives through private standard
-input. Finance's operator selects that source account from an authorized
-listing and confirms its mapping to the canonical `BankAccount`. An export
-with an account identifier must match the provisioned account. When an
+For the pilot, publish the ERP installation first. A connector provisioning
+command validates the existing ERP registration and the operator's company
+authority, then creates a source account for that operating company and
+installation. Its account identifier and currency arrive through private
+standard input. Finance's operator selects that source account from an
+authorized listing and confirms its mapping to the canonical `BankAccount`.
+An export with an account identifier must match the provisioned account. When an
 accepted profile omits it, require the operator to explicitly confirm the
 single-account export and record that attestation on the import.
 
@@ -138,19 +164,15 @@ recognizes the same source identity.
 
 ```mermaid
 erDiagram
-    INSTALLATION ||--o{ SOURCE_ACCOUNT : registers
     SOURCE_ACCOUNT ||--o{ SOURCE_CONNECTION : authorizes
     SOURCE_ACCOUNT ||--o{ STATEMENT_IMPORT : receives
     STATEMENT_IMPORT ||--o{ STATEMENT_ENTRY : stages
     SOURCE_CONNECTION ||--o{ GRANT_DELIVERY : records
-    INSTALLATION ||--o{ CONNECTOR_OPERATION : scopes
-    INSTALLATION {
-        uuid uid PK
-        uuid environment_uid
-    }
+    SOURCE_CONNECTION o|--o{ CONNECTOR_OPERATION : tracks
     SOURCE_ACCOUNT {
         uuid uid PK
-        uuid installation_uid FK
+        uuid environment_uid
+        uuid installation_uid "ERP registry reference"
         string adapter_key
         string account_key_digest
     }
@@ -165,6 +187,12 @@ erDiagram
         uuid connection_uid FK
         int generation
         uuid destination_release_uid
+    }
+    CONNECTOR_OPERATION {
+        uuid uid PK
+        uuid installation_uid "ERP registry reference"
+        uuid connection_uid FK
+        uuid request_uid
     }
     STATEMENT_IMPORT {
         uuid uid PK
@@ -440,8 +468,9 @@ close with commits on the same governed lock, recording a closed tombstone
 even when open has yet to arrive. Connector recovery retries every persisted
 delivery intent, including unacknowledged opens, using the original target
 and operation UID. Owner disconnect can finish after module disablement
-or binding retirement. Cleanup authority can close only the original
-generation. It cannot open a fence or authorize new work.
+or registration retirement. Recovery uses the immutable installation scope
+of the source account and the original binding and target from the grant
+delivery. Cleanup authority can close only the original generation.
 
 ```mermaid
 sequenceDiagram
@@ -506,11 +535,12 @@ separate approval. [Enable Banking accounts API](https://enablebanking.com/accou
   statement ingestion, bounded replay and paging. Test identical restart
   retries, bad format, oversized file, partial parse, stale grant and
   rehydration of a purged import.
-- [ ] **B05 · Registry and Settings.** Implement or use the ERP runtime YAML
-  registration from ADR 0002's registry extension. Register the exact
-  local banking release and binding, verify wrong-Environment denial,
-  exercise activation and connection separately and prove that ERP Finance
-  works with no connector configured.
+- [ ] **B05 · Registry and Settings.** Use the ERP-owned runtime YAML
+  registration from ADR 0002's registry extension. Publish the exact local
+  banking target and installation, then provision a source account under
+  that scope. Reject unregistered installations and wrong-Environment
+  requests. Exercise activation and connection separately and prove that
+  ERP Finance works with no connector configured.
 - [ ] **B06 · Finance account and review UI.** Add account and source mapping,
   party-alias review, bank movement queue and the explicit allocation
   drawer. Test actor and company isolation, rejected remapping, unknown
@@ -526,9 +556,10 @@ separate approval. [Enable Banking accounts API](https://enablebanking.com/accou
   close-before-open, outage and restart, late open, old review after
   reconnect and registry replacement.
 - [ ] **B09 · Portability.** Add a separately specified reference CSV
-  adapter and fixture for the same transactions. Run both adapters through
-  the same Finance code and demonstrate that overlapping evidence attaches
-  to existing movements without creating another payment.
+  adapter and fixture for the same transactions. Load it through the
+  connector adapter catalog and the same ERP installation and binding.
+  Demonstrate that overlapping evidence attaches to existing movements
+  without another payment or an ERP release.
 - [ ] **B10 · Local pilot sign-off.** Run the ERP site, ERP API and connector
   against verified local MetaTables SQLite. Record the redacted upload,
   reviewed allocations, invoice balances, explicit recovery and retirement
