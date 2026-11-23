@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy import or_, select, update
 
+from .connector_base import authenticated_workload_user
 from .models import SourceAccount, SourceConnection
 from .runtime import BankingError, uuid
 from .schedule import after_window, proposed, public_schedule, utc
@@ -17,14 +18,14 @@ log = logging.getLogger(__name__)
 
 
 def required_sync_job():
-    from mainsequence.client import Job, ResourceRelease, User
+    from mainsequence.client import Job, ResourceRelease
     from mainsequence.code_repository_context import require_code_repository_branch_context
 
     try:
         ctx = require_code_repository_branch_context("Banking transaction sync")
         if not ctx.is_authenticated_runtime:
-            caller = User.get_authenticated_user_details()
-            if caller.identity_type != "workload" or not caller.is_active or not caller.resource_release_uid:
+            caller = authenticated_workload_user("Banking API")
+            if not caller.resource_release_uid:
                 raise ValueError("A hosted Banking API workload is required")
             releases = ResourceRelease.filter(code_repository_branch_uid=ctx.code_repository_branch_uid,
                                               release_kind="fastapi", timeout=10)

@@ -48,7 +48,7 @@ class SubscriptionTests(TestCase):
                               task_schedule=SimpleNamespace(schedule=SimpleNamespace(expression="0 0 * * *")))
         with (
             patch("mainsequence.code_repository_context.require_code_repository_branch_context", return_value=ctx),
-            patch("mainsequence.client.User.get_authenticated_user_details", return_value=caller),
+            patch("src.banking_connectors.scheduled_reads.authenticated_workload_user", return_value=caller),
             patch("mainsequence.client.ResourceRelease.filter", return_value=[release]),
             patch("mainsequence.client.Job.filter", return_value=[job]),
         ):
