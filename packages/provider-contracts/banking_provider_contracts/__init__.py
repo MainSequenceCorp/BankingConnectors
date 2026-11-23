@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol
+from typing import Literal, Protocol
+
+ProviderMode = Literal["sandbox", "live"]
 
 
 class ProviderError(Exception):
@@ -20,6 +22,8 @@ class Account:
     currency: str | None
     masked_identifier: str | None
     ambiguous: bool
+    account_kind: str | None = None
+    holder_type: Literal["personal", "business"] | None = None
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,7 @@ class Consent:
     bank: str
     status: str
     expires_at: datetime | None
+    bank_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -57,11 +62,11 @@ class BankAdapterV1(Protocol):
     key: str
     adapter_key: str
     label: str
-    sandbox_key_env: str
+    key_env: str
     authorization_hosts: tuple[str, ...]
 
     @staticmethod
-    def valid_sandbox_key(value: str) -> bool: ...
+    def credential_mode(value: str) -> ProviderMode | None: ...
 
     def banks(self, country: str) -> list[dict]: ...
     def start(self, country: str, bank: str, request_id: str) -> Authorization: ...

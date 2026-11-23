@@ -1,9 +1,11 @@
-"""Optional live providers, consent grants and restartable local evidence pulls."""
+"""Bank provider configuration, consent grants and restartable evidence pulls."""
 
 import base64
+import logging
 import os
 import re
 from collections import Counter
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from hashlib import sha256
 from hmac import digest as hmac_digest
@@ -14,10 +16,11 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
+from banking_provider_contracts import BankAdapterV1, ProviderError, ProviderMode
 from pydantic import ValidationError
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import case, delete, insert, select, update
 
-from .contracts import Transaction
+from .contracts import BINDING, ConnectionInput, Transaction
 from .models import (
     ProviderAuthorizationAttempt as Attempt,
 )
@@ -40,12 +43,24 @@ from .models import (
     SourceAccount,
     SourceConnection,
 )
+from .platform_secret import platform_secret_uid, read_platform_secret
 from .runtime import BankingError, canonical, digest, loopback_origin, uuid
-from .service import guarded, instant, now
+from .scheduled_reads import ScheduledRead
+from .service import guarded, instant, now, public_account_label
 
 GROUP = "banking_connectors.providers"
+SUPPORTED_PROVIDER_KEYS = frozenset({"distyra"})
 MAX_PAGES = 60
 MAX_ROWS = 10_000
+PLATFORM_SECRET_REFERENCE = "mainsequence-secret:"
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ProviderConfiguration:
+    factory: type[BankAdapterV1]
+    mode: ProviderMode
+    key: str = field(repr=False)
 
 
 def installed_providers():
@@ -69,35 +84,69 @@ def provider_env(provider, setting):
     return f"BANKING_PROVIDER_{provider.upper().replace('-', '_')}_{setting}"
 
 
-def sandbox_key(factory):
-    if key_path := os.environ.get(provider_env(factory.key, "SANDBOX_KEY_FILE")):
-        return Path(key_path).read_text().strip()
-    if value := os.environ.get(factory.sandbox_key_env):
-        return value.strip()
+def _local_dotenv_key(name):
     dotenv = Path(".env")
     if dotenv.is_file():
         for line in reversed(dotenv.read_text().splitlines()):
             match = re.match(
-                r"^\s*(?:export\s+)?" + re.escape(factory.sandbox_key_env) + r"\s*=\s*(.*)$", line
+                r"^\s*(?:export\s+)?" + re.escape(name) + r"\s*=\s*(.*)$", line
             )
             if match:
                 return match[1].strip().strip("'").strip('"')
     return ""
 
 
+def _configuration(factory, local):
+    key = factory.key
+    key_file = os.environ.get(provider_env(key, "KEY_FILE"))
+    sandbox_file = os.environ.get(provider_env(key, "SANDBOX_KEY_FILE"))
+    secret_uid = os.environ.get(provider_env(key, "PLATFORM_SECRET_UID"))
+    expected_mode = os.environ.get(provider_env(key, "EXPECTED_MODE"))
+    if (not local and os.environ.get("MAINSEQUENCE_ORGANIZATION_ENVIRONMENT_UID")
+            and not any((key_file, sandbox_file, secret_uid, os.environ.get(factory.key_env)))):
+        secret_uid = platform_secret_uid(factory.key_env)
+    reference = None
+    if key_file:
+        value = Path(key_file).read_text().strip()
+    elif secret_uid:
+        secret_uid = str(uuid(secret_uid))
+        value = read_platform_secret(secret_uid, factory.key_env).strip()
+        reference = PLATFORM_SECRET_REFERENCE + secret_uid
+    elif sandbox_file:
+        value = Path(sandbox_file).read_text().strip()
+        if expected_mode not in {None, "sandbox"}:
+            raise ValueError("The legacy sandbox key file requires sandbox mode")
+        expected_mode = "sandbox"
+    elif factory.key_env in os.environ:
+        value = os.environ[factory.key_env].strip()
+    else:
+        value = _local_dotenv_key(factory.key_env) if local else ""
+    if not value:
+        return None
+    mode = factory.credential_mode(value)
+    if mode is None or (expected_mode and mode != expected_mode):
+        raise ValueError("The provider key is invalid or does not match the configured mode")
+    if os.environ.get(provider_env(key, "FIXTURE_ORIGIN")) and (not local or mode != "sandbox"):
+        raise ValueError("A protocol fixture requires local sandbox mode")
+    return ProviderConfiguration(factory, mode, reference or value)
+
+
 def configured_providers(local):
-    if not local:
-        return {}
-    return {
-        key: factory
-        for key, factory in installed_providers().items()
-        if os.environ.get(provider_env(key, "SANDBOX_KEY_FILE")) or sandbox_key(factory)
-    }
+    providers = {}
+    for key, factory in installed_providers().items():
+        if key not in SUPPORTED_PROVIDER_KEYS:
+            continue
+        try:
+            configuration = _configuration(factory, local)
+        except (OSError, ValueError):
+            logger.warning("Bank provider %s has an unavailable or invalid credential configuration", key)
+            continue
+        if configuration:
+            providers[key] = configuration
+    return providers
 
 
 def provider_call(call, *args):
-    from banking_provider_contracts import ProviderError
-
     try:
         return call(*args)
     except ProviderError as exc:
@@ -105,9 +154,10 @@ def provider_call(call, *args):
 
 
 class ProviderService:
-    def __init__(self, base, provider, factory):
+    def __init__(self, base, provider, factory, *, configuration=None, local):
         self.base, self.provider, self.factory = base, provider, factory
         self.store, self.config = base.store, base.config
+        self.configuration, self.local = configuration, local
 
     def seal(self, value, purpose, identifier):
         nonce = os.urandom(12)
@@ -121,12 +171,13 @@ class ProviderService:
         aad = canonical([str(self.config.scope), self.provider, purpose, str(identifier)])
         return self.base.cipher.decrypt(packed[:12], packed[12:], aad).decode()
 
-    def scope(self, installation=None):
+    def scope(self, installation=None, *, cleanup=False):
         rules = [
             Credential.environment_uid == self.config.scope,
             Credential.provider == self.provider,
-            Credential.mode == "sandbox",
         ]
+        if not cleanup:
+            rules.append(Credential.mode == self.configuration.mode)
         if installation is not None:
             rules.append(Credential.installation_uid == installation)
         return rules
@@ -136,16 +187,6 @@ class ProviderService:
         row = self.store.one(query)
         if row:
             return row
-        try:
-            key = sandbox_key(self.factory)
-        except (OSError, KeyError) as exc:
-            raise BankingError(
-                503, "provider_key_missing", "Configure the sandbox key file"
-            ) from exc
-        if not self.factory.valid_sandbox_key(key):
-            raise BankingError(
-                422, "provider_key_invalid", "Configure a valid provider sandbox key"
-            )
         identifier = uuid4()
         values = {
             "uid": identifier,
@@ -153,17 +194,28 @@ class ProviderService:
             "installation_uid": installation,
             "company_uid": company_uid,
             "provider": self.provider,
-            "mode": "sandbox",
+            "mode": self.configuration.mode,
             "key_id": sha256(self.config.seal_key).hexdigest(),
-            "encrypted_key": self.seal(key, "credential", identifier),
+            "encrypted_key": self.seal(self.configuration.key, "credential", identifier),
         }
         self.base.transact([insert(Credential).values(**values)])
         return self.store.one(query)
 
     def call(self, credential, method, *args):
         key = self.unseal(credential["encrypted_key"], "credential", credential["uid"])
+        if key.startswith(PLATFORM_SECRET_REFERENCE):
+            try:
+                key = read_platform_secret(
+                    key.removeprefix(PLATFORM_SECRET_REFERENCE), self.factory.key_env
+                ).strip()
+            except ValueError as exc:
+                raise BankingError(503, "provider_key_missing", "The bank credential is unavailable") from exc
+        if self.factory.credential_mode(key) != credential["mode"]:
+            raise BankingError(422, "provider_key_invalid", "The bank credential no longer matches the connection mode")
         fixture = os.environ.get(provider_env(self.provider, "FIXTURE_ORIGIN"))
         if fixture:
+            if not self.local or credential["mode"] != "sandbox":
+                raise BankingError(503, "provider_unavailable", "The bank connection mode is unavailable")
             with httpx.Client(
                 base_url=loopback_origin(fixture), timeout=15, trust_env=False
             ) as client:
@@ -175,16 +227,16 @@ class ProviderService:
         self.base.erp.operating_companies(actor, company_uid=company_uid)
         return self.call(self.credential(installation, company_uid), "banks", country)
 
-    def attempt(self, actor, identifier, *, admitted=True, unexpired=True):
+    def attempt(self, actor, identifier, *, admitted=True, unexpired=True, cleanup=False):
         row = self.store.one(
             select(Attempt.__table__).where(Attempt.uid == identifier, Attempt.actor_uid == actor)
         )
         if not row:
             raise BankingError(404, "unknown_attempt", "Bank authorization is unavailable")
-        rules = self.scope()
+        rules = self.scope(cleanup=cleanup)
         if admitted:
             installation, generation = self.base.erp.admit(actor, configure=True)
-            rules = self.scope(installation)
+            rules = self.scope(installation, cleanup=cleanup)
             if generation != row["binding_generation"]:
                 raise BankingError(409, "grant_changed", "The bank workflow changed")
         credential = self.store.one(
@@ -220,7 +272,7 @@ class ProviderService:
         bank_list = self.call(credential, "banks", command.country)
         if command.bank not in {item["key"] for item in bank_list}:
             raise BankingError(
-                422, "unknown_bank", "Select a bank from the sandbox business catalogue"
+                422, "unknown_bank", "Select an available business bank"
             )
         identifier = uuid4()
         row = dict(
@@ -240,37 +292,41 @@ class ProviderService:
 
     def complete_start(self, row, credential):
         identifier = uuid(row["uid"])
-        authorization = self.call(
-            credential, "start", row["country"], row["bank"], str(row["request_uid"])
-        )
-        self.base.transact(
-            [
-                guarded(
+        if row.get("encrypted_url"):
+            url = self.unseal(row["encrypted_url"], "url", identifier)
+        else:
+            if row.get("provider_reference"):
+                raise BankingError(409, "authorization_link_lost", "Cancel this unfinished authorization and start again")
+            authorization = self.call(
+                credential, "start", row["country"], row["bank"], str(row["request_uid"])
+            )
+            url = authorization.url
+            values = {
+                "provider_reference": authorization.reference,
+                "encrypted_url": self.seal(url, "url", identifier),
+            }
+            self.base.transact(
+                [guarded(
                     update(Attempt)
-                    .where(
-                        Attempt.uid == identifier,
-                        Attempt.state == "creating",
-                    )
-                    .values(provider_reference=authorization.reference)
+                    .where(Attempt.uid == identifier, Attempt.state == "creating", Attempt.encrypted_url.is_(None))
+                    .values(**values)
                     .returning(Attempt.uid),
                     "consent_attempt",
-                ),
-            ]
-        )
+                )]
+            )
+            row = {**row, **values}
         configured_hosts = os.environ.get(provider_env(self.provider, "AUTH_HOSTS"), "")
         hosts = {host.strip().lower() for host in configured_hosts.split(",") if host.strip()}
         hosts.update(self.factory.authorization_hosts)
-        if urlsplit(authorization.url).hostname not in hosts:
+        hostname = urlsplit(url).hostname
+        if hostname not in hosts:
+            if hostname and re.fullmatch(r"[a-z0-9.-]+", hostname):
+                logger.warning("Unrecognized bank authorization hostname: %s", hostname)
             raise BankingError(
                 502,
                 "authorization_origin",
-                "The bank authorization host requires local configuration",
+                "The bank approval page is temporarily unavailable. Try Connect again.",
             )
-        values = dict(
-            provider_reference=authorization.reference,
-            encrypted_url=self.seal(authorization.url, "url", identifier),
-            state="pending",
-        )
         self.base.transact(
             [
                 guarded(
@@ -279,38 +335,53 @@ class ProviderService:
                         Attempt.uid == identifier,
                         Attempt.state == "creating",
                     )
-                    .values(**values)
+                    .values(state="pending")
                     .returning(Attempt.uid),
                     "consent_attempt",
                 )
             ]
         )
-        return self.public_attempt({**row, **values}, include_link=True)
+        return self.public_attempt({**row, "state": "pending"}, include_link=True)
+
+    def resume(self, actor, identifier):
+        row, credential = self.attempt(actor, identifier)
+        if row["state"] == "creating":
+            return self.complete_start(row, credential)
+        return self.public_attempt(row, include_link=True)
 
     def public_attempt(self, row, *, include_link=False):
         result = {"uid": row["uid"], "state": row["state"]}
-        if include_link and row["state"] == "pending":
+        if include_link and row["state"] == "pending" and instant(row["expires_at"]) > now():
             result["authorization_url"] = self.unseal(row["encrypted_url"], "url", row["uid"])
+        if row["state"] == "approved" and row.get("selected"):
+            result["approved_source_uid"] = row["selected"]["source_uid"]
         return result
 
-    def active_accounts(self, row, credential):
+    def consent(self, row, credential):
         if not row["provider_reference"]:
             raise BankingError(
                 409,
                 "authorization_uncertain",
                 "Check the pending bank request before starting over",
             )
-        reference = row["provider_reference"]
-        consent = self.call(credential, "consent", reference, row["country"], row["bank"])
-        if consent.status != "active":
+        return self.call(credential, "consent", row["provider_reference"], row["country"], row["bank"])
+
+    @staticmethod
+    def consent_state(consent):
+        if consent.status == "active" and (consent.expires_at is None or consent.expires_at <= now()):
+            return "expired"
+        return consent.status
+
+    def active_accounts(self, row, credential, *, consent=None):
+        if consent is None:
+            consent = self.consent(row, credential)
+        if self.consent_state(consent) != "active":
             return consent, []
-        if consent.expires_at is None or consent.expires_at <= now():
-            raise BankingError(409, "provider_consent", "Bank consent has expired")
-        accounts = self.call(credential, "accounts", reference)
+        accounts = self.call(credential, "accounts", row["provider_reference"])
         return consent, [
             account
             for account in accounts
-            if account.currency == "EUR"
+            if account.currency and re.fullmatch(r"[A-Z]{3}", account.currency)
             and not account.ambiguous
             and account.stable_key
             and account.stable_basis in {"iban", "bank_identifier"}
@@ -324,6 +395,7 @@ class ProviderService:
         ))
         if credential is None:
             return None
+        deadline = now()
         rows = self.store.rows(
             select(Attempt.__table__)
             .where(
@@ -333,17 +405,36 @@ class ProviderService:
                 (Attempt.state == "cancelling")
                 | (
                     Attempt.state.in_(("creating", "pending", "approved"))
-                    & (Attempt.expires_at > now())
+                    & (Attempt.expires_at > deadline)
+                )
+                | (
+                    Attempt.state.in_(("pending", "approved"))
+                    & Attempt.provider_reference.is_not(None)
                 ),
-                ~select(Grant.uid).where(Grant.attempt_uid == Attempt.uid).exists(),
+                ~select(Grant.uid)
+                .join(SourceConnection, SourceConnection.uid == Grant.connection_uid)
+                .where(Grant.attempt_uid == Attempt.uid, SourceConnection.state != "opening")
+                .exists(),
             )
             .order_by(Attempt.expires_at.desc()),
             1,
         )
-        return self.public_attempt(rows[0], include_link=True) if rows else None
+        if not rows:
+            return None
+        row = rows[0]
+        if row["state"] == "cancelling" or instant(row["expires_at"]) > deadline:
+            return self.public_attempt(row, include_link=True)
+        # The launch link has timed out. Continue only from the exact saved bank consent.
+        consent = self.consent(row, credential)
+        if self.consent_state(consent) != "active":
+            return None
+        if row["state"] == "approved":
+            return self.public_attempt(row)
+        consent, accounts = self.active_accounts(row, credential, consent=consent)
+        return self.public_status(row, consent, accounts)
 
     def cancel(self, actor, identifier, request_uid):
-        row, credential = self.attempt(actor, identifier, admitted=False, unexpired=False)
+        row, credential = self.attempt(actor, identifier, admitted=False, unexpired=False, cleanup=True)
         if row["state"] == "cancelled":
             return self.public_attempt(row)
         if row["state"] == "creating" and not row["provider_reference"]:
@@ -384,10 +475,20 @@ class ProviderService:
         return self.public_attempt({**row, "state": "cancelled"})
 
     def status(self, actor, identifier):
-        row, credential = self.attempt(actor, identifier)
+        row, credential = self.attempt(actor, identifier, unexpired=False)
         if row["state"] in {"cancelled", "cancelling"}:
             return self.public_attempt(row)
+        if instant(row["expires_at"]) <= now():
+            if row["state"] == "creating" or not row["provider_reference"]:
+                return {"uid": identifier, "state": "expired"}
+            self.base.erp.operating_companies(actor, company_uid=uuid(credential["company_uid"]))
         consent, accounts = self.active_accounts(row, credential)
+        return self.public_status(row, consent, accounts)
+
+    def public_status(self, row, consent, accounts):
+        state = self.consent_state(consent)
+        if state == "pending" and instant(row["expires_at"]) <= now():
+            state = "expired"
         if row["selected"]:
             accounts = [
                 account
@@ -395,41 +496,87 @@ class ProviderService:
                 if account.reference == row["selected"]["account_reference"]
             ]
         return {
-            "uid": identifier,
-            "state": consent.status,
+            "uid": row["uid"],
+            "state": state,
+            "bank_name": consent.bank_name,
             "accounts": [
                 {
                     "key": account.reference,
                     "masked_label": account.masked_identifier,
                     "currency_code": account.currency,
+                    "holder_name": account.label,
+                    "account_kind": account.account_kind,
+                    "holder_type": account.holder_type,
                 }
-                for account in accounts
+                for account in accounts if state == "active"
             ],
         }
 
+    def link_options(self, actor, identifier):
+        row, credential = self.attempt(actor, identifier, unexpired=False)
+        if row["state"] not in {"pending", "approved"} or not row["provider_reference"]:
+            raise BankingError(409, "provider_consent", "Approve access at your bank first")
+        company_uid = uuid(credential["company_uid"])
+        installation = uuid(credential["installation_uid"])
+        selected = self.base.source(row["selected"]["source_uid"]) if row["selected"] else None
+        if selected and (uuid(selected["company_uid"]) != company_uid or uuid(selected["installation_uid"]) != installation):
+            raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
+        options = self.base.erp.bank_account_options(
+            actor, installation, row["binding_generation"], company_uid,
+            selected["uid"] if selected else None,
+        )
+        if selected:
+            options["approved_account_key"] = row["selected"]["account_reference"]
+            options["approved_account_label"] = public_account_label(selected)
+            options["approved_account_currency_code"] = selected["currency_code"]
+        return options
+
+    def link(self, actor, identifier, command):
+        row, credential = self.attempt(actor, identifier, unexpired=False)
+        selected = row["selected"]
+        key = command.account_key or (selected["account_reference"] if selected else None)
+        if not key:
+            raise BankingError(422, "unapproved_account", "Choose a bank account to link")
+        account = self.approve(actor, identifier, key)
+        source = self.base.source(account["uid"])
+        installation = uuid(credential["installation_uid"])
+        if uuid(source["installation_uid"]) != installation or uuid(source["company_uid"]) != uuid(credential["company_uid"]):
+            raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
+        self.base.erp.link_bank_account(
+            actor, installation, row["binding_generation"],
+            {**account, "account_fingerprint": source["fingerprint"]},
+            command.bank_account_uid,
+        )
+        return self.open(actor, identifier, ConnectionInput(
+            binding=BINDING, source_account_uid=uuid(source["uid"]), request_uid=command.request_uid,
+        ))
+
     def approve(self, actor, identifier, account_key):
-        row, credential = self.attempt(actor, identifier)
+        row, credential = self.attempt(actor, identifier, unexpired=False)
+        if row["state"] not in {"pending", "approved"}:
+            raise BankingError(409, "provider_consent", "Start a fresh bank authorization")
         company_uid = uuid(credential["company_uid"])
         self.base.erp.operating_companies(actor, company_uid=company_uid)
+        if row["selected"] and row["selected"]["account_reference"] != account_key:
+            raise BankingError(409, "request_conflict", "This bank approval already has an account selected")
+        consent, accounts = self.active_accounts(row, credential)
+        if self.consent_state(consent) != "active":
+            raise BankingError(409, "provider_consent", "The bank approval is no longer active")
+        account = next((entry for entry in accounts if entry.reference == account_key), None)
+        if not account:
+            raise BankingError(
+                422, "unapproved_account", "Select an authorized bank account"
+            )
         if row["selected"]:
-            if row["selected"]["account_reference"] != account_key:
-                raise BankingError(
-                    409, "request_conflict", "This consent already has an approved account"
-                )
             source = self.base.source(row["selected"]["source_uid"])
             if uuid(source["company_uid"]) != company_uid:
                 raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
             return self.base.public_account(source)
-        consent, accounts = self.active_accounts(row, credential)
-        account = next((entry for entry in accounts if entry.reference == account_key), None)
-        if not account:
-            raise BankingError(
-                422, "unapproved_account", "Select a verified EUR business bank account"
-            )
         installation = uuid(credential["installation_uid"])
-        fingerprint = self.hash_value(
-            [str(installation), row["bank"], account.currency, account.stable_key]
-        )
+        identity = [str(installation), row["bank"], account.currency, account.stable_key]
+        if credential["mode"] == "live":
+            identity.insert(0, "live")
+        fingerprint = self.hash_value(identity)
         source = self.store.one(
             select(SourceAccount.__table__).where(
                 SourceAccount.installation_uid == installation,
@@ -440,9 +587,7 @@ class ProviderService:
         steps = []
         if not source:
             suffix = (account.masked_identifier or "")[-4:]
-            label = (
-                f"{self.factory.label} •••• {suffix}" if suffix.isalnum() else self.factory.label
-            )
+            label = f"Bank account •••• {suffix}" if len(suffix) == 4 and suffix.isalnum() else "Bank account"
             source = dict(
                 uid=uuid4(),
                 environment_uid=self.config.scope,
@@ -478,15 +623,18 @@ class ProviderService:
         return self.base.public_account(source)
 
     def open(self, actor, attempt_uid, command):
-        attempt, credential = self.attempt(actor, attempt_uid)
+        attempt, credential = self.attempt(actor, attempt_uid, unexpired=False)
         selected = attempt["selected"]
-        if not selected or uuid(selected["source_uid"]) != command.source_account_uid:
+        if attempt["state"] != "approved" or not selected or uuid(selected["source_uid"]) != command.source_account_uid:
             raise BankingError(409, "unapproved_account", "Approve this bank account first")
+        company_uid = uuid(credential["company_uid"])
+        if instant(attempt["expires_at"]) <= now():
+            self.base.erp.operating_companies(actor, company_uid=company_uid)
         source = self.base.source(command.source_account_uid)
-        if uuid(source["company_uid"]) != uuid(credential["company_uid"]):
+        if uuid(source["company_uid"]) != company_uid:
             raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
         consent, accounts = self.active_accounts(attempt, credential)
-        if selected["account_reference"] not in {entry.reference for entry in accounts}:
+        if self.consent_state(consent) != "active" or selected["account_reference"] not in {entry.reference for entry in accounts}:
             raise BankingError(
                 409, "provider_consent", "The approved account is no longer authorized"
             )
@@ -541,7 +689,8 @@ class ProviderService:
         return {
             **grant,
             "adapter_key": self.factory.adapter_key,
-            "masked_label": source["masked_label"],
+            "masked_label": public_account_label(source),
+            "mode": credential["mode"],
         }
 
     def active(self, actor, identifier):
@@ -554,7 +703,10 @@ class ProviderService:
             or instant(grant["expires_at"]) <= now()
         ):
             raise BankingError(409, "provider_consent", "Renew the bank account consent")
-        return connection, source, grant
+        attempt, credential = self.attempt(
+            actor, uuid(grant["attempt_uid"]), admitted=False, unexpired=False
+        )
+        return connection, source, grant, attempt, credential
 
     def close(self, actor, identifier, command):
         connection, _ = self.base.connection(actor, identifier, admit=False)
@@ -562,10 +714,10 @@ class ProviderService:
         result = self.base.close(actor, identifier, command)
         if result["state"] != "closed" or not active or active["revoked"]:
             return result
-        attempt, credential = self.attempt(
-            actor, uuid(active["attempt_uid"]), admitted=False, unexpired=False
-        )
         try:
+            attempt, credential = self.attempt(
+                actor, uuid(active["attempt_uid"]), admitted=False, unexpired=False, cleanup=True
+            )
             self.call(credential, "revoke", attempt["provider_reference"], str(command.request_uid))
         except BankingError:
             return {**result, "state": "closing", "upstream_revocation_pending": True}
@@ -578,10 +730,16 @@ class ProviderService:
         return hmac_digest(self.config.account_key, canonical(value), "sha256").hex()
 
     def sync(self, actor, connection_uid, command):
-        connection, source, grant = self.active(actor, connection_uid)
-        attempt, credential = self.attempt(
-            actor, uuid(grant["attempt_uid"]), admitted=False, unexpired=False
-        )
+        connection, source, grant, attempt, credential = self.active(actor, connection_uid)
+        scheduled = isinstance(command, ScheduledRead)
+        def check_schedule():
+            self.base.erp.admit(actor, configure=True)
+            if not self.store.one(select(SourceConnection.uid).where(*command.guard())):
+                raise BankingError(409, "source_changed", "The automatic sync settings changed")
+            if self.consent_state(self.consent(attempt, credential)) != "active":
+                raise BankingError(409, "provider_consent", "Renew the bank account consent")
+        if scheduled:
+            check_schedule()
         reference, account = attempt["provider_reference"], attempt["selected"]["account_reference"]
         grant_uid = uuid(grant["uid"])
         existing = self.store.one(
@@ -610,6 +768,8 @@ class ProviderService:
             expires_at=stamp + timedelta(days=30),
             diagnostics={},
         )
+        if scheduled:
+            state.update(window_start=command.start, window_end=command.end)
         if existing:
             self.base.transact(
                 [
@@ -640,19 +800,26 @@ class ProviderService:
             )
         lease = (Run.uid == run_uid, Run.attempt_uid == attempt_uid, Run.state == "staging")
         try:
-            counts = self.pull(credential, reference, account, source, run_uid, lease, command)
+            counts = self.pull(credential, reference, account, source, run_uid, lease, command, grant_uid)
             self.active(actor, connection_uid)
+            if scheduled:
+                check_schedule()
             checkpoint = self.store.one(
                 select(Checkpoint.__table__).where(Checkpoint.grant_uid == grant_uid)
             )
             through = command.date_through
+            completed_at = now()
             steps = [
                 guarded(
-                    select(SourceConnection.uid).where(
+                    update(SourceConnection).where(
                         SourceConnection.uid == connection_uid,
                         SourceConnection.state == "active",
                         SourceConnection.generation == connection["generation"],
-                    ),
+                        *(command.guard() if scheduled else ()),
+                    ).values(**(command.completion(run_uid) if scheduled else {}), last_synced_at=case(
+                        (SourceConnection.last_synced_at > completed_at, SourceConnection.last_synced_at),
+                        else_=completed_at,
+                    )).returning(SourceConnection.uid),
                     "bank_sync_grant",
                 ),
                 guarded(
@@ -689,27 +856,54 @@ class ProviderService:
             raise
         return {"uid": run_uid, "state": "ready", "diagnostics": counts}
 
-    def pull(self, credential, reference, account, source, run, lease, command):
+    def pull(self, credential, reference, account, source, run, lease, command, grant_uid):
         continuation = None
         row_number = 0
         counts = Counter()
+        start = command.date_from
+        through = min(command.date_through, start + timedelta(days=30))
+        seen = {}
         for _ in range(MAX_PAGES):
+            if isinstance(command, ScheduledRead) and not self.store.one(
+                select(SourceConnection.uid).where(*command.guard())
+            ):
+                raise BankingError(409, "source_changed", "The automatic sync settings changed")
             page = self.call(
                 credential,
                 "transactions",
                 reference,
                 account,
-                command.date_from,
-                command.date_through,
+                start,
+                through,
                 continuation,
             )
             if page.incomplete or row_number + len(page.observations) > MAX_ROWS:
                 raise BankingError(409, "incomplete_pull", "Retry with a smaller date window")
             for group in batched(page.observations, 100, strict=False):
                 values = []
-                for entry in group:
+                evidence_rows = [self.evidence(source, entry) for entry in group]
+                if isinstance(command, ScheduledRead):
+                    identities = {identity for identity, _ in evidence_rows if identity and identity not in seen}
+                    if identities:
+                        previous = (select(Observation.identity, Observation.evidence_sha256)
+                            .join(Run, Run.uid == Observation.run_uid)
+                            .where(Run.grant_uid == grant_uid, Run.state == "ready",
+                                   Observation.identity.in_(identities)).distinct())
+                        for prior in self.store.rows(previous, MAX_ROWS):
+                            seen.setdefault(prior["identity"], set()).add(prior["evidence_sha256"])
+                for identity, evidence in evidence_rows:
+                    booked = (evidence.get("transaction") or {}).get("booking_date")
+                    if isinstance(command, ScheduledRead) and booked and not (str(start) <= booked <= str(through)):
+                        continue
+                    evidence_hash = digest(evidence)
+                    if isinstance(command, ScheduledRead) and identity:
+                        prior = seen.setdefault(identity, set())
+                        if evidence_hash in prior:
+                            continue
+                        if prior and evidence.get("transaction"):
+                            evidence = {**evidence, "transaction": {**evidence["transaction"], "correction": "correction"}}
+                        prior.add(evidence_hash)
                     row_number += 1
-                    identity, evidence = self.evidence(source, entry)
                     counts[evidence.get("diagnostic") or "eligible"] += 1
                     values.append(
                         dict(
@@ -717,10 +911,12 @@ class ProviderService:
                             run_uid=run,
                             position=row_number,
                             identity=identity,
-                            evidence_sha256=digest(evidence),
+                            evidence_sha256=evidence_hash,
                             payload=evidence,
                         )
                     )
+                if not values:
+                    continue
                 self.base.transact(
                     [
                         guarded(select(Run.uid).where(*lease), "bank_sync"),
@@ -728,7 +924,12 @@ class ProviderService:
                     ]
                 )
             if page.complete and not page.continuation:
-                return dict(counts)
+                if through == command.date_through:
+                    return dict(counts)
+                start = through + timedelta(days=1)
+                through = min(command.date_through, start + timedelta(days=30))
+                continuation = None
+                continue
             if not page.continuation or page.continuation == continuation:
                 break
             continuation = page.continuation
@@ -761,7 +962,7 @@ class ProviderService:
         return {key: row[key] for key in ("uid", "state", "diagnostics")}
 
     def run(self, actor, connection_uid, identifier):
-        connection, source, grant = self.active(actor, connection_uid)
+        connection, source, grant, attempt, credential = self.active(actor, connection_uid)
         run = self.store.one(
             select(Run.__table__).where(
                 Run.uid == identifier,
@@ -781,10 +982,21 @@ class ProviderService:
             installation_uid=str(source["installation_uid"]),
             attempt_uid=str(run["attempt_uid"]),
         )
-        return source, context
+        return source, context, attempt, credential
+
+    def scheduled_history(self, actor, connection_uid):
+        _, _, grant, _, _ = self.active(actor, connection_uid)
+        rows = self.store.rows(
+            select(Run.uid, Run.window_start, Run.window_end).where(
+                Run.grant_uid == uuid(grant["uid"]), Run.state == "ready",
+                Run.window_end.is_not(None), Run.expires_at > now(),
+            ).order_by(Run.window_end.desc()), 100,
+        )
+        return {"items": [{"run_uid": row["uid"], "start": instant(row["window_start"]).isoformat(),
+                           "end": instant(row["window_end"]).isoformat()} for row in rows]}
 
     def preview(self, actor, connection, identifier, cursor, limit):
-        _, context = self.run(actor, connection, identifier)
+        _, context, _, _ = self.run(actor, connection, identifier)
         position = 0
         if cursor:
             claim = self.base.unseal(actor, "cursor", cursor)
@@ -830,14 +1042,8 @@ class ProviderService:
 
     def redeem(self, actor, claim):
         context = claim["context"]
-        source, current = self.run(actor, uuid(context["connection_uid"]), uuid(context["run_uid"]))
-        connection, _ = self.base.connection(actor, uuid(context["connection_uid"]))
-        grant = self.base.provider_grant(connection)
-        attempt, credential = self.attempt(
-            actor,
-            uuid(grant["attempt_uid"]),
-            admitted=False,
-            unexpired=False,
+        source, current, attempt, credential = self.run(
+            actor, uuid(context["connection_uid"]), uuid(context["run_uid"])
         )
         consent = self.call(
             credential,

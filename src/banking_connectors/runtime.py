@@ -11,16 +11,27 @@ from uuid import UUID
 
 import httpx
 from erp_connector_base.migrations import require_local_source as require_local
-from metatables import MetaTable, configure_local_client
+from erp_connector_base.registration import erp_release
+from metatables import MetaTable, configure_local_client, get_runtime_status
 from metatables.compiled_sql.v1 import compile_sqlalchemy_statement, compile_sqlalchemy_statements
 
 from mainsequence.client import ResourceRelease
 
 from .contracts import BINDING
 from .models import MODELS, NAMESPACE
+from .platform_secret import platform_secret_uid, read_platform_secret
 
 PEER_HEADER = "X-ERP-Connector-Local-Token"
 FENCE_PATH = "/api/finance/v1/intake/grant-fences/"
+BANK_ACCOUNT_OPTIONS_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-options/"
+BANK_ACCOUNT_LINK_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-link/"
+BANK_LINK_ERRORS = {
+    "company_currency": "Choose a bank account in your operating company’s currency.",
+    "company_scope": "Choose a Finance account for this operating company.",
+    "bank_account_unavailable": "This Finance account is unavailable. Choose another account.",
+    "mapping_conflict": "This bank account already has a Finance account. Check the saved link and try again.",
+    "confirm_account_mapping": "Choose an existing Finance account to link.",
+}
 
 
 class BankingError(Exception):
@@ -71,7 +82,11 @@ class Config:
     @classmethod
     def load(cls, *, local):
         def key(name):
-            encoded = os.environ[name]
+            encoded = os.environ.get(name)
+            if not encoded and not local:
+                encoded = read_platform_secret(platform_secret_uid(name), name)
+            if not encoded:
+                raise ValueError(f"Banking requires {name}")
             result = base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4))
             if len(result) != 32:
                 raise RuntimeError("Banking keys must encode exactly 32 bytes")
@@ -86,6 +101,21 @@ class Config:
             or os.environ.get("MAINSEQUENCE_ORGANIZATION_ENVIRONMENT_UID")
         ):
             raise RuntimeError("Explicit local banking peer authentication is required")
+        source = os.environ.get("BANKING_METATABLES_SOURCE_UID")
+        release = os.environ.get("ERP_BANKING_ERP_RELEASE_UID")
+        workload = os.environ.get("ERP_BANKING_ERP_WORKLOAD_UID")
+        if not local:
+            if not source:
+                status = get_runtime_status()
+                bootstrap = status.get("bootstrap") or {}
+                if status.get("local_mode") is not False or not bootstrap.get("active") or bootstrap.get("status") != "ready":
+                    raise RuntimeError("Banking requires its active hosted DataSource")
+                source = (status.get("data_source") or {}).get("uid")
+            if not release or not workload:
+                peer = erp_release(os.environ["MAINSEQUENCE_ORGANIZATION_ENVIRONMENT_UID"])
+                if (release and release != peer.uid) or (workload and workload != peer.workload_user_uid):
+                    raise RuntimeError("ERP peer configuration does not match the hosted release")
+                release, workload = peer.uid, peer.workload_user_uid
         config = cls(
             uuid(
                 os.environ[
@@ -94,9 +124,9 @@ class Config:
                     else "MAINSEQUENCE_ORGANIZATION_ENVIRONMENT_UID"
                 ]
             ),
-            uuid(os.environ["BANKING_METATABLES_SOURCE_UID"]),
-            uuid(os.environ["ERP_BANKING_ERP_RELEASE_UID"]),
-            uuid(os.environ["ERP_BANKING_ERP_WORKLOAD_UID"]),
+            uuid(source),
+            uuid(release),
+            uuid(workload),
             loopback_origin(os.environ["ERP_BANKING_ERP_LOCAL_ORIGIN"]) if local else None,
             token,
             key("BANKING_CLAIM_KEY"),
@@ -136,6 +166,20 @@ class ERP:
                     idempotent=True,
                     allow_redirects=False,
                 )
+            if route == FENCE_PATH and response.status_code == 409:
+                try:
+                    code = response.json()["error"]["code"]
+                except (KeyError, TypeError, ValueError):
+                    code = None
+                if code == "unmapped_account":
+                    raise BankingError(409, code, "Create or map the bank account in Finance before finishing this connection")
+            if route in {BANK_ACCOUNT_OPTIONS_PATH, BANK_ACCOUNT_LINK_PATH} and response.status_code in {403, 404, 409, 422}:
+                try:
+                    code = response.json()["error"]["code"]
+                except (KeyError, TypeError, ValueError):
+                    code = None
+                if code in BANK_LINK_ERRORS:
+                    raise BankingError(response.status_code, code, BANK_LINK_ERRORS[code])
             if response.status_code in {401, 403, 404, 409, 422}:
                 raise BankingError(
                     response.status_code, "erp_admission", "ERP denied this banking action"
@@ -178,6 +222,21 @@ class ERP:
             "binding_generation": generation, "items": jsonable_encoder(items),
         })
 
+    def bank_account_options(self, actor, installation, generation, company_uid, source_uid):
+        return self.post(BANK_ACCOUNT_OPTIONS_PATH, {
+            "actor_uid": str(actor), "installation_uid": str(installation),
+            "binding_generation": generation, "operating_company_uid": str(company_uid),
+            "source_account_uid": str(source_uid) if source_uid is not None else None,
+        })
+
+    def link_bank_account(self, actor, installation, generation, source, bank_account_uid):
+        from fastapi.encoders import jsonable_encoder
+
+        return self.post(BANK_ACCOUNT_LINK_PATH, jsonable_encoder({
+            "actor_uid": actor, "installation_uid": installation, "binding_generation": generation,
+            "source": source, "bank_account_uid": bank_account_uid,
+        }))
+
     def fence(self, connection, source, action):
         document = self.post(
             FENCE_PATH,
@@ -198,7 +257,7 @@ class ERP:
             release=connection["destination_uid"],
         )
         if document.get("state") != ("closed" if action == "close" else "open"):
-            raise BankingError(409, "grant_closed", "Finance did not acknowledge the file grant")
+            raise BankingError(409, "grant_closed", "Finance did not acknowledge the bank connection")
 
 
 class Store:

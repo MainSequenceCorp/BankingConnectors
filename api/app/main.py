@@ -1,45 +1,59 @@
 """BankingConnectors statement and provider API."""
 
+import asyncio
 import ipaddress
+import logging
+import sys
+from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from hmac import compare_digest
-from typing import Annotated, Literal
+from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from erp_connector_base.manifest import connector_manifest as build_manifest
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile
+from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from starlette.concurrency import run_in_threadpool
 
 from mainsequence.client import User
 from mainsequence.client.exceptions import BadRequestError
 from mainsequence.server.fastapi import install_request_identity
-from src.banking_connectors.adapters.registry import ADAPTERS, MAX_BYTES
 from src.banking_connectors.contracts import (
     BINDING,
     CAPABILITY,
     CONNECTOR,
-    AccountInput,
+    DISTYRA_ADAPTER_KEY,
+    LEGACY_FILE_ADAPTER_KEYS,
     CloseInput,
-    ConnectionInput,
     PreviewInput,
     RedeemInput,
     Transaction,
 )
+from src.banking_connectors.coverage import COUNTRY_PATTERN, business_bank_coverage
 from src.banking_connectors.providers import (
     ProviderService,
     configured_providers,
     installed_providers,
 )
 from src.banking_connectors.runtime import ERP, PEER_HEADER, BankingError, Config, Store, uuid
+from src.banking_connectors.schedule import ScheduleChange
+from src.banking_connectors.scheduled_reads import (
+    due_accounts,
+    required_sync_job,
+    run_batch,
+    settings,
+)
 from src.banking_connectors.service import Service
 
 from .provider_routes import router as provider_routes
 
 ROOT = "/api/connector/v1"
+
+
+class ScheduledBatch(BaseModel):
+    cursor: UUID | None = None
 
 
 class SelectedBooking(BaseModel):
@@ -78,7 +92,35 @@ def loopback(request):
 
 
 def create_app(*, local=False):
-    application = FastAPI(title="BankingConnectors", version="0.1.0")
+    async def local_schedule_loop():
+        while True:
+            await asyncio.sleep(15)
+            try:
+                if await asyncio.to_thread(lambda: due_accounts(current(), limit=1)):
+                    child = await asyncio.create_subprocess_exec(
+                        sys.executable, "-m", "jobs.transaction_sync", "--local",
+                    )
+                    try:
+                        await child.wait()
+                    finally:
+                        if child.returncode is None:
+                            child.terminate()
+                            await child.wait()
+            except Exception:
+                logging.getLogger(__name__).exception("Local banking scheduler could not check due accounts")
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        worker = asyncio.create_task(local_schedule_loop()) if local else None
+        try:
+            yield
+        finally:
+            if worker:
+                worker.cancel()
+                with suppress(asyncio.CancelledError):
+                    await worker
+
+    application = FastAPI(title="BankingConnectors", version="0.1.0", lifespan=lifespan)
 
     @lru_cache(maxsize=1)
     def current():
@@ -88,15 +130,15 @@ def create_app(*, local=False):
             raise BankingError(503, "runtime_unavailable", "Banking runtime is unavailable. Check the launcher logs.") from exc
         return Service(config, Store(config), ERP(config))
 
-    @lru_cache(maxsize=1)
     def provider_catalog():
         return configured_providers(local)
 
-    def provider_for(key):
-        provider = provider_catalog().get(key)
-        if not provider:
+    def provider_for(key, *, cleanup=False):
+        configuration = None if cleanup else provider_catalog().get(key)
+        factory = installed_providers().get(key) if cleanup else configuration and configuration.factory
+        if not factory:
             raise BankingError(404, "provider_unavailable", "This banking provider is unavailable")
-        return ProviderService(current(), key, provider)
+        return ProviderService(current(), key, factory, configuration=configuration, local=local)
 
     def identify(request, *, peer=False):
         if local:
@@ -125,7 +167,7 @@ def create_app(*, local=False):
             return uuid(caller.uid)
         actor = User.get_requester() or caller
         if uuid(actor.uid) == config.erp_workload:
-            raise BankingError(403, "forbidden", "A bank file connection requires a person")
+            raise BankingError(403, "forbidden", "A bank connection requires a person")
         return uuid(actor.uid)
 
     @application.exception_handler(BankingError)
@@ -165,23 +207,20 @@ def create_app(*, local=False):
             CONNECTOR,
             {
                 CAPABILITY: {
-                    "operations": ["statement_upload", "preview", "resolve", "commit"],
+                    "operations": ["preview", "resolve", "commit"],
                     "result_schema": Transaction.model_json_schema(),
                 }
             },
             providers=[
                 {
-                    "key": provider.key,
-                    "adapter_key": provider.adapter_key,
-                    "label": provider.label,
-                    "mode": "sandbox",
+                    "key": provider.factory.key,
+                    "adapter_key": provider.factory.adapter_key,
+                    "label": provider.factory.label,
+                    "mode": provider.mode,
                 }
                 for provider in provider_catalog().values()
             ],
-            adapters=[
-                {"key": adapter.key, "format": adapter.format, "label": adapter.label}
-                for adapter in ADAPTERS.values()
-            ],
+            adapters=[],
         )
 
     @application.get(ROOT + "/configuration/")
@@ -202,13 +241,21 @@ def create_app(*, local=False):
     def operating_companies(request: Request, page_index: int = Query(0, ge=0, le=100000)):
         return current().erp.operating_companies(identify(request), page_index=page_index)
 
+    @application.get(ROOT + "/banking/coverage/")
+    def coverage(request: Request, country: str | None = Query(None, pattern=COUNTRY_PATTERN)):
+        current().erp.admit(identify(request))
+        return business_bank_coverage(country)
+
     @application.get(ROOT + "/banking/source-accounts/")
     def accounts(request: Request, binding: Literal[BINDING]):
         return {"items": current().accounts(identify(request))}
 
-    @application.post(ROOT + "/banking/source-accounts/", status_code=201)
-    def create_account(request: Request, command: AccountInput):
-        return current().create_account(identify(request), command)
+    @application.post(ROOT + "/banking/source-accounts/", status_code=410, include_in_schema=False)
+    @application.post(ROOT + "/connections/", status_code=410, include_in_schema=False)
+    @application.post(ROOT + "/banking/statements/", status_code=410, include_in_schema=False)
+    def retired_file_workflow(request: Request):
+        current().erp.admit(identify(request))
+        raise BankingError(410, "statement_upload_retired", "Connect to your bank to bring in new transactions")
 
     @application.post(ROOT + "/banking/source-accounts/{source_uid}/deliver/")
     def deliver_source(request: Request, source_uid: UUID):
@@ -218,8 +265,11 @@ def create_app(*, local=False):
         source = service.source(source_uid)
         if uuid(source["installation_uid"]) != installation:
             raise BankingError(404, "unknown_source", "Bank source account is unavailable")
-        evidence = {**service.public_account(source), "account_fingerprint": source["fingerprint"],
-                    "requires_existing_account": source["adapter_key"] not in ADAPTERS}
+        evidence = {
+            **service.public_account(source),
+            "account_fingerprint": source["fingerprint"],
+            "requires_existing_account": source["adapter_key"] not in (LEGACY_FILE_ADAPTER_KEYS | {DISTYRA_ADAPTER_KEY}),
+        }
         return service.erp.deliver(actor, installation, generation, [
             {"purpose": "source", "reference": str(source_uid), "evidence": evidence},
         ])
@@ -228,42 +278,45 @@ def create_app(*, local=False):
     def connections(request: Request, binding: Literal[BINDING]):
         return {"items": current().connections(identify(request))}
 
-    @application.post(ROOT + "/connections/")
-    def open_file_grant(request: Request, command: ConnectionInput):
-        return current().open(identify(request), command)
+    @application.post(ROOT + "/connections/{uid}/automatic-sync/preview/")
+    def preview_schedule(request: Request, uid: UUID, command: ScheduleChange):
+        return settings(provider_for("distyra", cleanup=command.frequency == "off"), identify(request), uid, command, preview=True)
+
+    @application.get(ROOT + "/connections/{uid}/sync-history/")
+    def sync_history(request: Request, uid: UUID, binding: Literal[BINDING]):
+        return provider_for("distyra").scheduled_history(identify(request), uid)
+
+    @application.post(ROOT + "/connections/{uid}/automatic-sync/")
+    def save_schedule(request: Request, uid: UUID, command: ScheduleChange):
+        actor = identify(request)
+        if not local and command.frequency != "off":
+            required_sync_job()
+        return settings(provider_for("distyra", cleanup=command.frequency == "off"), actor, uid, command)
+
+    @application.post(ROOT + "/scheduled-reads/run/", include_in_schema=False)
+    def scheduled_reads(request: Request, command: ScheduledBatch):
+        if local or getattr(request.state, "organization_environment_uid", None) != str(current().config.scope):
+            raise BankingError(403, "forbidden", "The Banking Job workload is required")
+        job = required_sync_job()
+        if str(User.get_logged_user().uid) != str(job.workload_user_uid):
+            raise BankingError(403, "forbidden", "The Banking Job workload is required")
+        return run_batch(current(), provider_for, command.cursor, limit=1)
 
     @application.post(ROOT + "/connections/{uid}/disconnect/")
     def disconnect(request: Request, uid: UUID, command: CloseInput):
         actor = identify(request)
         service = current()
         connection, source = service.connection(actor, uid, admit=False)
-        if source["adapter_key"] in ADAPTERS:
+        if source["adapter_key"] in LEGACY_FILE_ADAPTER_KEYS:
             return service.close(actor, uid, command)
-        for key, provider in (installed_providers() if local else {}).items():
+        for key, provider in installed_providers().items():
             if provider.adapter_key == source["adapter_key"]:
-                return ProviderService(service, key, provider).close(actor, uid, command)
+                return ProviderService(service, key, provider, local=local).close(actor, uid, command)
         result = service.close(actor, uid, command)
         grant = service.provider_grant(connection)
         if result["state"] == "closed" and grant and not grant["revoked"]:
             return {**result, "state": "closing", "upstream_revocation_pending": True}
         return result
-
-    @application.post(ROOT + "/banking/statements/", status_code=201)
-    async def upload_statement(
-        request: Request,
-        connection_uid: Annotated[UUID, Form()],
-        adapter_key: Annotated[str, Form(max_length=64)],
-        file: Annotated[UploadFile, File()],
-        confirm_account: Annotated[bool, Form()] = False,
-    ):
-        try:
-            actor = await run_in_threadpool(identify, request)
-            data = await file.read(MAX_BYTES + 1)
-            return await run_in_threadpool(
-                current().upload, actor, connection_uid, adapter_key, data, confirm_account
-            )
-        finally:
-            await file.close()
 
     @application.get(ROOT + "/banking/statements/{uid}/")
     def get_statement(request: Request, uid: UUID, connection_uid: UUID):

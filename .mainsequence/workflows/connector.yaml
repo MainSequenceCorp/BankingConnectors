@@ -4,9 +4,19 @@ resources:
   - key: banking
     kind: fastapi
     access:
+      branch: reader
       branches:
         - repository: MetaTables
           policy: reader
+        - repository: MainSequenceCRMAPI
+          policy: reader
+      secrets:
+        - name: DYSTRA_API_KEY
+          policy: value_reader
+        - name: BANKING_ACCOUNT_KEY
+          policy: value_reader
+        - name: BANKING_CLAIM_KEY
+          policy: value_reader
     spec:
       source_path: api/app/main.py
       automatic_deployment: true
@@ -41,6 +51,26 @@ resources:
       cpu_request: "0.5"
       memory_request: "1"
       max_runtime_seconds: 900
+      automatic_redeployment:
+        enabled: true
+        tag_regex: '^v[0-9]+[.][0-9]+[.][0-9]+-connector$'
+  - key: transaction-sync
+    kind: job
+    access:
+      resources:
+        - key: banking
+          policy: user
+    spec:
+      name: Banking transaction sync
+      execution_path: jobs/transaction_sync.py
+      cpu_request: "0.5"
+      memory_request: "1"
+      max_runtime_seconds: 1800
+      task_schedule:
+        schedule:
+          type: crontab
+          expression: '0 0 * * *'
+          timezone: UTC
       automatic_redeployment:
         enabled: true
         tag_regex: '^v[0-9]+[.][0-9]+[.][0-9]+-connector$'

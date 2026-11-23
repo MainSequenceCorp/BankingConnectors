@@ -24,9 +24,20 @@ class SelectAccount(Input):
     account_key: str = Field(min_length=1, max_length=256)
 
 
+class LinkAccount(Input):
+    binding: Literal[BINDING]
+    account_key: str | None = Field(default=None, min_length=1, max_length=256)
+    bank_account_uid: UUID | None
+    request_uid: UUID
+
+
 class CancelConsent(Input):
     binding: Literal[BINDING]
     request_uid: UUID
+
+
+class ResumeConsent(Input):
+    binding: Literal[BINDING]
 
 
 class SyncInput(Input):
@@ -70,13 +81,25 @@ def router(root, provider_for, identify):
     def status(key: str, attempt_uid: UUID, request: Request, binding: Literal[BINDING]):
         return provider_for(key).status(identify(request), attempt_uid)
 
+    @routes.post("/banking/providers/{key}/authorizations/{attempt_uid}/resume/")
+    def resume(key: str, attempt_uid: UUID, request: Request, command: ResumeConsent):
+        return provider_for(key).resume(identify(request), attempt_uid)
+
     @routes.post("/banking/providers/{key}/authorizations/{attempt_uid}/cancel/")
     def cancel(key: str, attempt_uid: UUID, request: Request, command: CancelConsent):
-        return provider_for(key).cancel(identify(request), attempt_uid, command.request_uid)
+        return provider_for(key, cleanup=True).cancel(identify(request), attempt_uid, command.request_uid)
 
     @routes.post("/banking/providers/{key}/authorizations/{attempt_uid}/account/", status_code=201)
     def approve(key: str, attempt_uid: UUID, request: Request, command: SelectAccount):
         return provider_for(key).approve(identify(request), attempt_uid, command.account_key)
+
+    @routes.get("/banking/providers/{key}/authorizations/{attempt_uid}/link-options/")
+    def link_options(key: str, attempt_uid: UUID, request: Request, binding: Literal[BINDING]):
+        return provider_for(key).link_options(identify(request), attempt_uid)
+
+    @routes.post("/banking/providers/{key}/authorizations/{attempt_uid}/link/")
+    def link_account(key: str, attempt_uid: UUID, request: Request, command: LinkAccount):
+        return provider_for(key).link(identify(request), attempt_uid, command)
 
     @routes.post("/banking/providers/{key}/authorizations/{attempt_uid}/grant/")
     def open_grant(key: str, attempt_uid: UUID, request: Request, command: ConnectionInput):

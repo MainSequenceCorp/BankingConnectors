@@ -1,54 +1,193 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { StaticSiteIframeClient } from "@dev-mainsequence/command-center-sdk/embed";
-import { ApplicationCard, ApplicationPageStack } from "@dev-mainsequence/command-center-sdk/layout";
-import { Button, Field, Input, useFieldControlProps } from "@dev-mainsequence/command-center-sdk/controls";
-import { ResourcePicker } from "@dev-mainsequence/command-center-sdk/views";
-import { BankProvider, type BankGrant, type ConnectorRequest, type Provider } from "./BankProvider";
-import { requestFrom } from "./transport";
+import { ApplicationCard, ApplicationPageStack, useCommandCenterViewport } from "@dev-mainsequence/command-center-sdk/layout";
+import { Button, type ButtonSize } from "@dev-mainsequence/command-center-sdk/controls";
+import { resolveResourceDetailTabs, type ResourceDetailTabDefinition } from "@dev-mainsequence/command-center-sdk/resource";
+import { EntitySummary, ResourceDetailShell, ResourceIconLabelCell, ResourceStatusCell } from "@dev-mainsequence/command-center-sdk/views";
+import { BankProvider, BankTransactionSync, type BankGrant, type Provider } from "./BankProvider";
+import { FieldPicker, FormField } from "./FormField";
+import { BankingRequestError, requestFrom, type ConnectorRequest } from "./transport";
+import { AccountList, AccountTime } from "./AccountList";
+import { AccountNextSync, AccountSyncConfiguration } from "./SyncConfiguration";
+import { AutomaticSync } from "./AutomaticSync";
+import "./configuration.css";
 
 const binding = "banking.finance.bank-reconciliation";
 const root = "/api/connector/v1";
 const query = "?binding=" + encodeURIComponent(binding);
-type Source = { uid: string; company_uid: string; masked_label: string; adapter_key: string };
+type Source = { uid: string; company_uid: string; masked_label: string; currency_code?: string };
 type Company = { uid: string; name: string };
-type Manifest = { adapters: { key: string; label: string }[]; providers: Provider[] };
-type Booking = { row_locator: number; booking_date?: string; signed_amount: string; currency_code: string; claim_token: string; commit_claim_token?: string };
+type Manifest = { providers: Provider[] };
+type Booking = {
+  row_locator: number;
+  booking_status?: "booked" | "pending";
+  booking_date?: string | null;
+  value_date?: string | null;
+  signed_amount?: string | null;
+  currency_code?: string | null;
+  counterparty_name?: string | null;
+  remittance_text?: string | null;
+  structured_reference?: string | null;
+  end_to_end_reference?: string | null;
+  correction?: "reversal" | "correction" | null;
+  diagnostic?: string | null;
+  claim_token: string | null;
+  commit_claim_token: string | null;
+};
 type Access = { can_configure: boolean };
 
+const bankingTabs: ResourceDetailTabDefinition<Access>[] = [
+  { id: "connections", label: "Connections" },
+  { id: "add-bank", label: "Add bank", isVisible: access => access.can_configure },
+];
+
+const bookingDiagnostics: Record<string, string> = {
+  not_booked: "The bank has yet to book this transaction.",
+  unknown_amount: "The bank did not provide a usable amount.",
+  unstable_identity: "The bank did not provide a stable transaction reference.",
+  invalid_booking: "The bank returned incomplete transaction details.",
+  unexpected_currency: "The transaction currency differs from the connected account currency.",
+};
+
+function BookingSummary({ row, pending, actionSize, onSubmit }: { row: Booking; pending: boolean; actionSize: ButtonSize; onSubmit: () => void }) {
+  const canSubmit = Boolean(row.claim_token && row.commit_claim_token);
+  const amount = [row.signed_amount, row.currency_code].filter(Boolean).join(" ");
+  const fields = [
+    { key: "counterparty", label: "Counterparty", value: row.counterparty_name },
+    { key: "booking-date", label: "Booking date", value: row.booking_date },
+    { key: "value-date", label: "Value date", value: row.value_date },
+    { key: "description", label: "Payment description", value: row.remittance_text },
+    { key: "reference", label: "Payment reference", value: row.structured_reference },
+    { key: "end-to-end", label: "End-to-end reference", value: row.end_to_end_reference },
+  ].filter(field => Boolean(field.value));
+  return <EntitySummary
+    summary={{
+      entity: { id: row.row_locator, type: "Bank transaction", title: amount || "Bank transaction" },
+      badges: [
+        ...(row.booking_status ? [{ key: "status", label: row.booking_status === "booked" ? "Booked" : "Pending" }] : []),
+        ...(row.correction ? [{ key: "correction", label: row.correction === "reversal" ? "Reversal" : "Correction" }] : []),
+      ],
+      inline_fields: fields,
+      highlight_fields: [],
+      stats: [],
+      summary_warning: row.diagnostic
+        ? bookingDiagnostics[row.diagnostic] ?? "This transaction is unavailable for Finance review."
+        : canSubmit ? null : "This transaction is unavailable for Finance review.",
+    }}
+    actions={canSubmit ? <Button size={actionSize} disabled={pending} onClick={onSubmit}>Submit booking to Finance</Button> : undefined}
+  />;
+}
+
+function ConnectionStatus({ state, mode }: { state?: string; mode?: string }) {
+  if (state === "active") return <ResourceStatusCell tone="success" label={mode === "sandbox" ? "Connected in test mode" : "Connected"} />;
+  if (state === "opening") return <ResourceStatusCell tone="warning" label="Connection pending" />;
+  if (state === "closing") return <ResourceStatusCell tone="warning" label="Disconnect pending" />;
+  return <ResourceStatusCell label="Disconnected" />;
+}
+
+function companyName(company: Company): string | undefined {
+  const name = company.name?.trim();
+  const uuid = /\b(?:[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i;
+  if (!name || /^(?:undefined|null)$/i.test(name) || uuid.test(name) || name.toLowerCase() === company.uid.toLowerCase()) {
+    return undefined;
+  }
+  return name;
+}
+
 function CompanyPicker({ companies, value, onChange }: { companies: Company[]; value: string; onChange: (uid: string) => void }) {
-  const { id, disabled } = useFieldControlProps();
-  return <ResourcePicker id={id} disabled={disabled} ariaLabel="Operating company" value={value || null} onValueChange={onChange}
-    placeholder="Select an operating company" fullWidth
-    options={companies.map(company => ({ value: company.uid, label: company.name }))} />;
+  return <FieldPicker ariaLabel="Operating company" value={value || null} onValueChange={onChange}
+    placeholder="Select an operating company" fullWidth presentation="auto" searchable
+    options={companies.map(company => {
+      const label = companyName(company);
+      return { value: company.uid, label: label ?? "Operating company name unavailable", disabled: !label };
+    })} />;
 }
 
 export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   const [setup, setSetup] = useState<{ access: Access; manifest: Manifest; sources: Source[]; grants: BankGrant[]; companies: Company[] }>();
   const [ownedGrants, setOwnedGrants] = useState<BankGrant[]>([]);
+  const [bankCountries, setBankCountries] = useState<string[]>([]);
   const [companyUid, setCompanyUid] = useState("");
+  const [tabId, setTabId] = useState("connections");
+  const [syncAccountUid, setSyncAccountUid] = useState<string | null>(null);
+  const [scheduleUid, setScheduleUid] = useState<string | null>(null);
+  const [history, setHistory] = useState<{ account: string; windows: { start: string; end: string; run_uid: string }[] }>();
   const [failure, setFailure] = useState("");
   const [pending, setPending] = useState(false);
   const [revision, setRevision] = useState(0);
-  const [adapter, setAdapter] = useState("");
-  const [identifier, setIdentifier] = useState("");
-  const [label, setLabel] = useState("");
   const [bookings, setBookings] = useState<Booking[]>([]);
-  const [upload, setUpload] = useState<{ source: string; file: File; confirmed: boolean }>();
   const [next, setNext] = useState<{ path: string; params: object; cursor: string }>();
-  const [currency, setCurrency] = useState("");
   const [notice, setNotice] = useState("");
-  const request: ConnectorRequest = useCallback(async <T,>(path: string, data?: object | FormData, signal?: AbortSignal) => {
-    const form = data instanceof FormData;
+  const tabRegion = useRef<HTMLDivElement>(null);
+  const focusTab = useRef(false);
+  const actionSize = useCommandCenterViewport().coarsePointer ? "medium" : "small";
+  const canConfigure = setup?.access.can_configure === true;
+  const provider = setup?.manifest.providers[0];
+  const grants = setup?.grants ?? ownedGrants;
+  const syncableGrants = provider ? grants.filter(grant => grant.state === "active" &&
+    grant.adapter_key === provider.adapter_key && (grant.mode ?? "sandbox") === provider.mode) : [];
+  const syncAccount = syncableGrants.find(grant => grant.uid === syncAccountUid);
+  const sources = setup?.sources;
+  const accounts = useMemo(() => {
+    const byUid = new Map(sources?.map(source => [source.uid, source]));
+    return grants.flatMap(grant => {
+      const source = byUid.get(grant.source_uid);
+      if (!source && grant.state === "closed") return [];
+      return [{ label: source?.masked_label || grant.masked_label || "Bank account", source, grant }];
+    });
+  }, [grants, sources]);
+  const { activeTab, tabs } = resolveResourceDetailTabs(bankingTabs, {
+    activeTabId: tabId,
+    resource: { can_configure: canConfigure },
+  });
+  const activeTabId = activeTab?.id;
+  const addingBank = activeTabId === "add-bank";
+
+  useEffect(() => {
+    if (!focusTab.current) return;
+    focusTab.current = false;
+    tabRegion.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+  }, [activeTabId]);
+
+  function showTab(nextTabId: string) {
+    if (activeTabId === nextTabId) return;
+    focusTab.current = true;
+    setTabId(nextTabId);
+  }
+
+  function showSync(accountUid: string | null) {
+    setScheduleUid(null);
+    setHistory(undefined);
+    setSyncAccountUid(accountUid);
+    setBookings([]);
+    setNext(undefined);
+    setNotice("");
+  }
+
+  function connected(grant: BankGrant) {
+    setSetup(current => current && { ...current, grants: [...current.grants.filter(row => row.uid !== grant.uid), grant] });
+    showSync(null);
+    setNotice("Account connected.");
+    showTab("connections");
+  }
+
+  const request: ConnectorRequest = useCallback(async <T,>(path: string, data?: object, signal?: AbortSignal) => {
     const response = await requestFrom(client)(root + path, {
-      signal, method: data ? "POST" : "GET", headers: data && !form ? { "Content-Type": "application/json" } : undefined,
-      body: form ? data : data ? JSON.stringify(data) : undefined,
+      signal, method: data ? "POST" : "GET", headers: data ? { "Content-Type": "application/json" } : undefined,
+      body: data ? JSON.stringify(data) : undefined,
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
       if (path === "/configuration/" && response.status === 403 && error?.error?.code === "erp_admission") {
         throw new Error("Banking is unavailable for this ERP session.");
       }
-      throw new Error(error?.error?.message ?? error?.detail ?? "Banking configuration is unavailable.");
+      if (["provider_unavailable", "provider_key_missing", "provider_key_invalid"].includes(error?.error?.code)) {
+        throw new Error("Online bank connections are unavailable in this environment.");
+      }
+      if (error?.error?.code === "unmapped_account") {
+        throw new BankingRequestError("Couldn’t connect this account. Try again.", response.status);
+      }
+      throw new BankingRequestError(error?.error?.message ?? error?.detail ?? "Banking configuration is unavailable.", response.status);
     }
     const result = await response.json();
     return result as T;
@@ -78,7 +217,7 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
         const grants = await readGrants();
         const [manifest, sources] = await Promise.all([get<Manifest>("/manifest/"), get<{ items: Source[] }>("/banking/source-accounts/" + query)]);
         const companies: Company[] = [];
-        if (access.can_configure) {
+        if (access.can_configure && (manifest.providers.length || sources.items.length)) {
           let pageIndex = 0;
           let hasNextPage: boolean;
           do {
@@ -93,109 +232,137 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
         if (controller.signal.aborted) return;
         setCompanyUid(current => companies.some(company => company.uid === current) ? current : "");
         setFailure(""); setSetup({ access, manifest, sources: sources.items, grants, companies });
-        setAdapter(current => current || manifest.adapters[0]?.key || "");
       } catch (error) {
         if (!controller.signal.aborted) { setSetup(undefined); setFailure(error instanceof Error ? error.message : "Configuration unavailable."); }
       }
     })();
     return () => controller.abort();
   }, [request, revision]);
+
+  useEffect(() => {
+    if (!canConfigure || !provider?.key) return;
+    const controller = new AbortController();
+    void request<{ countries: string[] }>("/banking/coverage/", undefined, controller.signal)
+      .then(result => { if (!controller.signal.aborted) setBankCountries(result.countries); })
+      .catch(() => { if (!controller.signal.aborted) setBankCountries([]); });
+    return () => controller.abort();
+  }, [canConfigure, provider?.key, request]);
+
   async function run(action: () => Promise<void>) {
     setPending(true); setFailure(""); setNotice("");
     try { await action(); setRevision(value => value + 1); }
     catch (error) { setFailure(error instanceof Error ? error.message : "Banking request failed."); }
     finally { setPending(false); }
   }
+  const addBank = canConfigure ? <Button size={actionSize} variant="primary" onClick={() => showTab("add-bank")}>Add bank</Button> : null;
+  const canManageSchedule = (grant: BankGrant) => canConfigure && grant.state === "active" &&
+    (syncableGrants.includes(grant) || grant.sync_configuration?.mode === "scheduled");
+  const editingSchedule = accounts.find(({ grant }) => grant.uid === scheduleUid && canManageSchedule(grant));
+
   return <ApplicationPageStack>
-    <details>
-      <summary>Setup guide</summary>
-      <ol>
-        <li>Choose the operating company that owns the account. If it is missing, check Business Directory → Operating companies.</li>
-        <li>For a statement source, enter its name, identifier and currency, and select the file adapter.</li>
-        <li>For a provider account, complete the bank's consent flow and check the masked account before connecting.</li>
-      </ol>
-      <p>Disconnect bank account closes the source. Posted Finance records remain available.</p>
-    </details>
-    {failure && <p role="alert">{failure} <Button onClick={() => setRevision(value => value + 1)}>Reload</Button></p>}
-    {notice && <p role="status">{notice}</p>}
-    {!setup && !failure && <p role="status">Loading bank connections…</p>}
-    {!setup && ownedGrants.filter(grant => grant.state !== "closed").map(grant => <ApplicationCard key={grant.uid}>
-      <p>{grant.masked_label} · {grant.state}</p>
-      <Button disabled={pending} onClick={() => void run(async () => {
-        await request("/connections/" + grant.uid + "/disconnect/", { binding, expected_generation: grant.generation, request_uid: crypto.randomUUID() });
-      })}>Disconnect bank account</Button>
-    </ApplicationCard>)}
-    {setup && <>
-      {setup.access.can_configure && <ApplicationCard>
-        {setup.companies.length ? <Field label="Operating company" description="Select the company that will own the new bank account.">
-          <CompanyPicker companies={setup.companies} value={companyUid} onChange={setCompanyUid} />
-        </Field> : <p>No operating companies are available. Add one in Business Directory to configure a new bank account.</p>}
-      </ApplicationCard>}
-      {setup.manifest.providers.map(provider => <BankProvider key={provider.key + ":" + companyUid} provider={provider} binding={binding}
-        companyUid={companyUid}
-        canConfigure={setup.access.can_configure} connector={request} grants={setup.grants} busy={pending} run={run}
-        onGrant={() => setRevision(value => value + 1)}
-        onPreview={(path, connection) => preview(path, { binding, connection_uid: connection })} />)}
-      {setup.access.can_configure && companyUid && <ApplicationCard header={<h2>Add a statement source</h2>}>
-        <Field label="File adapter"><ResourcePicker ariaLabel="File adapter" value={adapter} onValueChange={setAdapter}
-          options={setup.manifest.adapters.map(item => ({ value: item.key, label: item.label }))} /></Field>
-        <Field label="Source account name"><Input value={label} onChange={e => setLabel(e.target.value)} /></Field>
-        <Field label="Account identifier"><Input value={identifier} onChange={e => setIdentifier(e.target.value)} /></Field>
-        <Field label="Currency"><Input value={currency} maxLength={3} onChange={e => setCurrency(e.target.value.toUpperCase())} /></Field>
-        <Button disabled={pending || !adapter || !label || !identifier || !/^[A-Z]{3}$/.test(currency)} onClick={() => void run(async () => {
-          await request("/banking/source-accounts/", { binding, operating_company_uid: companyUid, adapter_key: adapter,
-            account_identifier: identifier, currency_code: currency, label });
-          setLabel(""); setIdentifier(""); setNotice("Source account added.");
-        })}>Add source account</Button>
-      </ApplicationCard>}
-      <ApplicationCard header={<h2>Bank connections</h2>}>
-        {!setup.sources.length && <p>No source accounts configured.</p>}
-        {setup.sources.map(source => {
-          const grant = setup.grants.find(item => item.source_uid === source.uid && item.state !== "closed");
-          const company = setup.companies.find(item => item.uid === source.company_uid);
-          return <section key={source.uid}><h3>{source.masked_label}</h3>
-            {company && <p>{company.name}</p>}
-            <p>{grant?.state ?? "Disconnected"}</p>
-            {setup.access.can_configure && <Button disabled={pending} onClick={() => void run(async () => {
-              await request("/banking/source-accounts/" + source.uid + "/deliver/", {});
-              setNotice("Source submitted for Finance account mapping.");
-            })}>Submit source to Finance</Button>}
-            {grant?.state === "active" && setup.manifest.adapters.some(item => item.key === source.adapter_key) && <>
-              <Field label="Bank statement"><input type="file" onChange={event => {
-                const file = event.target.files?.[0];
-                setUpload(file ? { file, source: source.uid, confirmed: false } : undefined);
-              }} /></Field>
-              {upload?.source === source.uid && <label><input type="checkbox" checked={upload.confirmed}
-                onChange={event => setUpload({ ...upload, confirmed: event.target.checked })} />
-                I verified this statement belongs to {source.masked_label} if its account identifier is missing.
-              </label>}
-              <Button disabled={upload?.source !== source.uid || pending} onClick={() => void run(async () => {
-                if (!upload || upload.source !== source.uid) return;
-                const body = new FormData(); body.append("file", upload.file); body.append("confirm_account", String(upload.confirmed)); body.append("connection_uid", grant.uid);
-                body.append("adapter_key", source.adapter_key);
-                const statement = await request<{ uid: string }>("/banking/statements/", body);
-                await preview("/sources/banking.transactions/preview/", { binding, connection_uid: grant.uid, statement_uid: statement.uid });
-                setUpload(undefined);
-              })}>Preview statement</Button>
-            </>}
-            {grant ? <Button disabled={pending} onClick={() => void run(async () => {
-              await request("/connections/" + grant.uid + "/disconnect/", { binding, expected_generation: grant.generation, request_uid: crypto.randomUUID() });
-            })}>Disconnect bank account</Button> : setup.manifest.adapters.some(item => item.key === source.adapter_key) &&
-              <Button disabled={pending} onClick={() => void run(async () => {
-                await request("/connections/", { binding, source_account_uid: source.uid, request_uid: crypto.randomUUID() });
-              })}>Connect statement source</Button>}
-          </section>;
-        })}
-      </ApplicationCard>
-      {bookings.length > 0 && <ApplicationCard header={<h2>Selected source bookings</h2>}>
-        {bookings.map(row => <div key={row.claim_token}>
-          {row.booking_date ?? "Pending"} · {row.signed_amount} {row.currency_code}
-          <Button disabled={pending} onClick={() => void run(async () => {
-            await request("/banking/bookings/deliver/", { reference: crypto.randomUUID(), review: row.claim_token, commit: row.commit_claim_token });
-            setNotice("Booking submitted for Finance review.");
-          })}>Submit booking to Finance</Button></div>)}
-        {next && <Button disabled={pending} onClick={() => void run(() => preview(next.path, next.params, next.cursor))}>More bookings</Button>}
-      </ApplicationCard>}
-    </>}
+      {failure && <p role="alert" className="banking-actions">
+        <span>{failure}</span>
+        <Button size={actionSize} variant="ghost" onClick={() => setRevision(value => value + 1)}>Reload</Button>
+      </p>}
+      {notice && <p role="status">{notice}</p>}
+      <div ref={tabRegion}>
+        <ResourceDetailShell embedded tabsLabel="Banking sections"
+          tabs={tabs} activeTabId={activeTabId} onTabChange={setTabId}>
+          <div hidden={addingBank}>
+            <ApplicationPageStack>
+              {!setup && !failure && <p role="status">Loading bank connections…</p>}
+              {(setup || (failure && accounts.length > 0)) && <AccountList id="connected-accounts" title="Bank accounts"
+                rows={accounts} getId={row => row.grant.uid} headerAction={addBank} empty="No bank connections yet"
+                columns={[
+                  { id: "account", header: "Account", importance: "primary", renderCell: ({ label, source }) => {
+                    const company = setup?.companies.find(item => item.uid === source?.company_uid);
+                    const meta = [company && companyName(company), source?.currency_code].filter(Boolean).join(" · ");
+                    return <ResourceIconLabelCell label={label} meta={meta || undefined} />;
+                  } },
+                  { id: "status", header: "Status", importance: "secondary", renderCell: ({ grant }) =>
+                    <ConnectionStatus state={grant.state} mode={grant.mode} /> },
+                  { id: "linked", header: "Linked on", importance: "secondary", renderCell: ({ grant }) =>
+                    <AccountTime value={grant.linked_at} fallback={grant.state === "opening" ? "Awaiting connection" : "Date unavailable"} /> },
+                  { id: "sync-configuration", header: "Sync configuration", importance: "secondary", renderCell: ({ grant }) =>
+                    <div className="banking-sync-configuration"><AccountSyncConfiguration config={grant.sync_configuration} />
+                      {canManageSchedule(grant) && <Button variant="ghost" size={actionSize}
+                        aria-expanded={scheduleUid === grant.uid} onClick={() => {
+                          showSync(null); setScheduleUid(scheduleUid === grant.uid ? null : grant.uid);
+                        }}>Automatic sync</Button>}
+                    </div> },
+                  { id: "last-sync", header: "Last sync", importance: "secondary", renderCell: ({ grant }) => {
+                    const noSyncYet = grant.has_synced === false || (grant.has_synced === undefined && Boolean(grant.linked_at));
+                    return <><AccountTime value={grant.last_synced_at} fallback={noSyncYet ? "No sync yet" : "Date unavailable"} />
+                      {grant.last_window && syncableGrants.includes(grant) && <Button size={actionSize} variant="ghost" disabled={pending}
+                        onClick={() => void run(async () => {
+                          showSync(null);
+                          const result = await request<{ items: NonNullable<typeof history>["windows"] }>("/connections/" + grant.uid + "/sync-history/" + query);
+                          setHistory({ account: grant.uid, windows: result.items });
+                        })}>Sync history</Button>}</>;
+                  } },
+                  { id: "next-sync", header: "Next sync", importance: "secondary", renderCell: ({ grant }) =>
+                    <AccountNextSync config={grant.sync_configuration} /> },
+                  { id: "actions", header: "Actions", importance: "secondary", renderCell: ({ grant }) =>
+                    <div className="banking-actions">
+                      {syncableGrants.includes(grant) && <Button size={actionSize} disabled={pending}
+                        aria-expanded={syncAccount?.uid === grant.uid} aria-controls={syncAccount?.uid === grant.uid ? "transaction-sync" : undefined}
+                        onClick={() => showSync(syncAccount?.uid === grant.uid ? null : grant.uid)}>Sync transactions</Button>}
+                      {grant.state !== "closed" && <Button size={actionSize} variant="ghost" disabled={pending}
+                        aria-label="Disconnect bank account" onClick={() => void run(async () => {
+                          await request("/connections/" + grant.uid + "/disconnect/", { binding, expected_generation: grant.generation, request_uid: crypto.randomUUID() });
+                          if (grant.uid === syncAccountUid) showSync(null);
+                        })}>Disconnect</Button>}
+                    </div> },
+                ]} />}
+              {syncAccount && provider && <div id="transaction-sync">
+                <BankTransactionSync key={syncAccount.uid + ":" + syncAccount.generation} provider={provider} binding={binding} connector={request}
+                  grant={syncAccount} accountLabel={accounts.find(row => row.grant.uid === syncAccount.uid)?.label || "Bank account"}
+                  busy={pending} actionSize={actionSize} run={run}
+                  onPreview={path => preview(path, { binding, connection_uid: syncAccount.uid })} />
+              </div>}
+              {editingSchedule && <AutomaticSync key={editingSchedule.grant.uid + ":" + editingSchedule.grant.generation}
+                grant={editingSchedule.grant} label={editingSchedule.label} binding={binding} request={request} size={actionSize}
+                close={() => setScheduleUid(null)} saved={(config, revision) => {
+                  setSetup(current => current && { ...current, grants: current.grants.map(grant => grant.uid === scheduleUid
+                    ? { ...grant, sync_configuration: config, schedule_revision: revision } : grant) });
+                  setScheduleUid(null); setNotice(config.mode === "scheduled" ? "Automatic sync scheduled." : "Automatic sync turned off.");
+                  setRevision(value => value + 1);
+                }} />}
+              {history && provider && <AccountList id="sync-history" title="Sync history" rows={history.windows} getId={w => w.run_uid} empty="No recent scheduled reads"
+                columns={[
+                  { id: "start", header: "From", importance: "primary", renderCell: w => <AccountTime value={w.start} timeZone="UTC" fallback="Unknown" /> },
+                  { id: "end", header: "Until", importance: "secondary", renderCell: w => <AccountTime value={w.end} timeZone="UTC" fallback="Unknown" /> },
+                  { id: "review", header: "Transactions", importance: "secondary", renderCell: w => <Button size={actionSize} disabled={pending}
+                    onClick={() => void run(() => preview("/banking/providers/" + provider.key + "/sync/" + w.run_uid + "/preview/",
+                      { binding, connection_uid: history.account }))}>View transactions</Button> },
+                ]} />}
+              {(syncAccount || history) && bookings.length > 0 && <ApplicationCard aria-label="Transactions ready for review" header={<h2>Transactions ready for review</h2>}
+                footer={next && <Button size={actionSize} disabled={pending}
+                  onClick={() => void run(() => preview(next.path, next.params, next.cursor))}>More bookings</Button>}>
+                <ApplicationPageStack>
+                  {bookings.map(row => <BookingSummary key={row.row_locator} row={row} pending={pending} actionSize={actionSize} onSubmit={() => void run(async () => {
+                    await request("/banking/bookings/deliver/", { reference: crypto.randomUUID(), review: row.claim_token, commit: row.commit_claim_token });
+                    setNotice("Booking submitted for Finance review.");
+                  })} />)}
+                </ApplicationPageStack>
+              </ApplicationCard>}
+            </ApplicationPageStack>
+          </div>
+          {setup && canConfigure && <div hidden={!addingBank}>
+            <ApplicationPageStack>
+              {!provider ? <ApplicationCard header={<h2>Find your bank</h2>}>
+                <p>Online bank connections are unavailable in this environment.</p>
+              </ApplicationCard> : <BankProvider key={[provider.key, provider.mode, companyUid].join(":")}
+                provider={provider} binding={binding} companyUid={companyUid}
+                companyPicker={setup.companies.length
+                  ? <FormField label="Operating company" help="Choose the company that owns the bank account you are setting up." disabled={pending}>
+                    <CompanyPicker companies={setup.companies} value={companyUid} onChange={setCompanyUid} />
+                  </FormField>
+                  : <p>No operating companies are available. Add one in Business Directory to configure a new bank account.</p>}
+                countries={bankCountries} connector={request} busy={pending} actionSize={actionSize} run={run} onConnected={connected} />}
+            </ApplicationPageStack>
+          </div>}
+        </ResourceDetailShell>
+      </div>
   </ApplicationPageStack>;
 }

@@ -1,0 +1,7 @@
+schema=1
+library_name=erp-connector-base
+namespace=erp_connector_base
+pinned_version=0.1.2
+skills_path=/home/jose/mainsequence-dev/main-sequence-workbench/projects/bankingconnectors-392e9d19-500a-425d-9459-9fbd13b7407e/.venv/lib/python3.13/site-packages/erp_connector_base/_skills
+copied_at_utc=2026-11-23T21:31:30Z
+command=erp-connector-base copy-skills

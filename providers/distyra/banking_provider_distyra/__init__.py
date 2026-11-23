@@ -1,4 +1,4 @@
-"""Distyra Connect sandbox and read-only account information adapter."""
+"""Distyra Connect read-only account information adapter."""
 
 import json
 import re
@@ -15,6 +15,7 @@ from banking_provider_contracts import (
     Observation,
     Page,
     ProviderError,
+    ProviderMode,
 )
 
 
@@ -24,12 +25,19 @@ class Distyra:
     adapter_key = "distyra_connect_v1"
     label = "Distyra Connect"
     origin = "https://api.distyra.com"
-    sandbox_key_env = "DYSTRA_API_KEY"
-    authorization_hosts = ("api.distyra.com", "portal.distyra.com", "auth.enablebanking.com")
+    key_env = "DYSTRA_API_KEY"
+    authorization_hosts = (
+        "api.distyra.com",
+        "portal.distyra.com",
+        "auth.enablebanking.com",
+        "tilisy.enablebanking.com",
+    )
 
     @staticmethod
-    def valid_sandbox_key(value: str) -> bool:
-        return re.fullmatch(r"sk_test_[A-Za-z0-9_-]{8,248}", value) is not None
+    def credential_mode(value: str) -> ProviderMode | None:
+        if value.startswith("sk_test_"):
+            return "sandbox" if re.fullmatch(r"sk_test_[A-Za-z0-9_-]{8,248}", value) else None
+        return "live" if re.fullmatch(r"sk_[A-Za-z0-9_-]{8,248}", value) else None
 
     def __init__(self, key, *, client=None):
         self.client = client
@@ -136,7 +144,9 @@ class Distyra:
                 raise ValueError
         except (TypeError, ValueError) as exc:
             raise ProviderError(502, "provider_response", "Unexpected consent expiry") from exc
-        return Consent(reference, bank, data["status"], expiry)
+        bank_name = data.get("aspsp_name")
+        name = bank_name.strip() if isinstance(bank_name, str) else ""
+        return Consent(reference, bank, data["status"], expiry, bank_name=name or None)
 
     def accounts(self, reference):
         data, _ = self.request(
@@ -151,11 +161,13 @@ class Distyra:
                 row.get("currency"),
                 row.get("iban_masked"),
                 row.get("account_key_basis") == "duplicate" or row.get("shares_iban") is True,
+                account_kind="current",
+                holder_type=row.get("account_type")
+                if row.get("account_type") in ("personal", "business")
+                else None,
             )
             for row in data.get("accounts", [])
-            if row.get("account_id")
-            and row.get("account_type") in {None, "business"}
-            and row.get("cash_account_type") == "CACC"
+            if row.get("account_id") and row.get("cash_account_type") == "CACC"
         ]
 
     def transactions(self, reference, account, start, through, continuation):

@@ -10,6 +10,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
@@ -61,7 +62,7 @@ class SourceConnection(Private, PlatformManagedMetaTable, Base):
     __metatable_description__ = (
         "A person's file upload authorization and its original Finance fence destination."
     )
-    __table_args__ = (UniqueConstraint("source_uid", "actor_uid"),)
+    __table_args__ = (UniqueConstraint("source_uid", "actor_uid"), Index("ix_banking_schedule_due", "sync_due"))
     source_uid: Mapped[UUID] = col(
         "Source account", Uuid(), ForeignKey(SourceAccount.uid), index=True
     )
@@ -69,6 +70,15 @@ class SourceConnection(Private, PlatformManagedMetaTable, Base):
     generation: Mapped[int] = col("File grant generation", Integer())
     binding_generation: Mapped[int] = col("ERP workflow generation", Integer())
     state: Mapped[str] = col("Opening, active, closing or closed", String(10))
+    linked_at: Mapped[datetime | None] = col("UTC activation time of this connection generation", DateTime(timezone=True))
+    last_synced_at: Mapped[datetime | None] = col("UTC time of the most recent successful transaction sync in this generation", DateTime(timezone=True))
+    sync_plan: Mapped[dict | None] = col("Authorized cadence and queued schedule changes", JSON(none_as_null=True))
+    sync_revision: Mapped[UUID | None] = col("Last accepted schedule edit", Uuid())
+    sync_start: Mapped[datetime | None] = col("Inclusive pending window start", DateTime(timezone=True))
+    sync_due: Mapped[datetime | None] = col("Exclusive pending window end", DateTime(timezone=True))
+    sync_retry: Mapped[datetime | None] = col("Earliest next attempted read", DateTime(timezone=True))
+    sync_issue: Mapped[str | None] = col("Reason for a deferred or paused read", String(24))
+    last_window: Mapped[dict | None] = col("Latest completed scheduled window and review reference", JSON(none_as_null=True))
     open_request_uid: Mapped[UUID] = col("Opening request identity", Uuid())
     close_request_uid: Mapped[UUID | None] = col("Closing request identity", Uuid())
     destination_uid: Mapped[UUID] = col("Original Finance API release", Uuid())
@@ -186,6 +196,8 @@ class ProviderRun(Private, PlatformManagedMetaTable, Base):
     __table_args__ = (UniqueConstraint("grant_uid", "request_uid"),)
 
     grant_uid: Mapped[UUID] = col("Owning provider grant", Uuid(), ForeignKey(ProviderGrant.uid))
+    window_start: Mapped[datetime | None] = col("Inclusive scheduled UTC boundary", DateTime(timezone=True))
+    window_end: Mapped[datetime | None] = col("Exclusive scheduled UTC boundary", DateTime(timezone=True))
     request_uid: Mapped[UUID] = col("Sync request UID", Uuid())
     attempt_uid: Mapped[UUID] = col("Current pull attempt", Uuid())
     state: Mapped[str] = col("Pull lifecycle state", String(16))

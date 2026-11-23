@@ -65,10 +65,32 @@ wheels = [
 ]
 
 [[package]]
+name = "banking-provider-contracts"
+version = "1.1.0"
+source = { directory = "packages/provider-contracts" }
+
+[[package]]
+name = "banking-provider-distyra"
+version = "0.2.0"
+source = { directory = "providers/distyra" }
+dependencies = [
+    { name = "banking-provider-contracts" },
+    { name = "httpx" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "banking-provider-contracts", specifier = ">=1.1,<2" },
+    { name = "httpx", specifier = ">=0.27,<1" },
+]
+
+[[package]]
 name = "bankingconnectors"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "banking-provider-contracts" },
+    { name = "banking-provider-distyra" },
     { name = "cryptography" },
     { name = "erp-connector-base" },
     { name = "fastapi" },
@@ -81,8 +103,10 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "banking-provider-contracts", directory = "packages/provider-contracts" },
+    { name = "banking-provider-distyra", directory = "providers/distyra" },
     { name = "cryptography", specifier = ">=46" },
-    { name = "erp-connector-base", path = "vendor/erp_connector_base-0.1.0-py3-none-any.whl" },
+    { name = "erp-connector-base", path = "vendor/erp_connector_base-0.1.2-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.110,<1" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "mainsequence", specifier = "==9.0.40" },
@@ -392,14 +416,14 @@ wheels = [
 
 [[package]]
 name = "erp-connector-base"
-version = "0.1.0"
-source = { path = "vendor/erp_connector_base-0.1.0-py3-none-any.whl" }
+version = "0.1.2"
+source = { path = "vendor/erp_connector_base-0.1.2-py3-none-any.whl" }
 dependencies = [
     { name = "mainsequence" },
     { name = "mainsequence-metatable" },
 ]
 wheels = [
-    { filename = "erp_connector_base-0.1.0-py3-none-any.whl", hash = "sha256:74d290bb37e7b4e85d1d09caeae49f9cb03daad322847fc37d2085df251d73e6" },
+    { filename = "erp_connector_base-0.1.2-py3-none-any.whl", hash = "sha256:76e8dbbdaf426ce256d45a983b619a989887d6e93f2b8b2a802acf98e739d49d" },
 ]
 
 [package.metadata]

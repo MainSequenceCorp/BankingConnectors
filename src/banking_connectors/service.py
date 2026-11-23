@@ -1,11 +1,9 @@
-"""Durable source grants, statement staging, and review evidence."""
+"""Durable bank grants and review evidence."""
 
 import base64
 import json
 import os
-from datetime import UTC, datetime, timedelta
-from hashlib import sha256
-from itertools import batched
+from datetime import UTC, datetime
 from time import time
 from uuid import uuid4
 
@@ -15,9 +13,11 @@ from metatables import MetaTableTransactionGuardError
 from metatables.compiled_sql.v1 import GuardedStatement
 from sqlalchemy import delete, insert, select, update
 
-from .adapters.registry import ADAPTERS, MAX_BYTES, InvalidExport
-from .contracts import BINDING
+from .contracts import BINDING, DISTYRA_ADAPTER_KEY
 from .models import (
+    ProviderAuthorizationAttempt,
+    ProviderCheckpoint,
+    ProviderCredential,
     ProviderGrant,
     ProviderObservation,
     ProviderRun,
@@ -26,7 +26,8 @@ from .models import (
     StatementEntry,
     StatementImport,
 )
-from .runtime import BankingError, canonical, digest, uuid
+from .runtime import BankingError, canonical, uuid
+from .schedule import public_schedule
 
 
 def now():
@@ -41,6 +42,15 @@ def instant(value):
 
 def guarded(query, label):
     return GuardedStatement(query, expect_rows=1, label=label)
+
+
+def public_account_label(row):
+    label = row["masked_label"]
+    if row.get("adapter_key") == DISTYRA_ADAPTER_KEY and (
+        label == "Distyra Connect" or label.startswith("Distyra Connect •••• ")
+    ):
+        return label.replace("Distyra Connect", "Bank account", 1)
+    return label
 
 
 class Service:
@@ -72,59 +82,8 @@ class Service:
     def public_account(self, row):
         return {
             key: row[key]
-            for key in ("uid", "company_uid", "adapter_key", "masked_label", "currency_code")
-        }
-
-    def create_account(self, actor, command):
-        installation, _ = self.erp.admit(actor, configure=True)
-        if command.adapter_key not in ADAPTERS:
-            raise BankingError(
-                422,
-                "source_unavailable",
-                "Select an available file adapter",
-            )
-        self.erp.operating_companies(actor, company_uid=command.operating_company_uid)
-        try:
-            fingerprint = self.config.fingerprint(command.account_identifier)
-        except ValueError as exc:
-            raise BankingError(
-                422, "invalid_account", "The source account identifier is invalid"
-            ) from exc
-        if (
-            command.account_identifier[-4:] == command.label
-            or "".join(command.account_identifier.split()).upper()
-            in "".join(command.label.split()).upper()
-        ):
-            raise BankingError(
-                422, "invalid_label", "Use a name that does not contain the bank account identifier"
-            )
-        query = select(SourceAccount.__table__).where(
-            SourceAccount.environment_uid == self.config.scope,
-            SourceAccount.installation_uid == installation,
-            SourceAccount.adapter_key == command.adapter_key,
-            SourceAccount.fingerprint == fingerprint,
-        )
-        row = self.store.one(query)
-        if not row:
-            values = dict(
-                uid=uuid4(),
-                environment_uid=self.config.scope,
-                installation_uid=installation,
-                company_uid=command.operating_company_uid,
-                adapter_key=command.adapter_key,
-                fingerprint=fingerprint,
-                masked_label=f"{command.label} •••• {command.account_identifier[-4:]}",
-                currency_code=command.currency_code,
-            )
-            self.transact([insert(SourceAccount).values(**values)])
-            row = values
-        if uuid(row["company_uid"]) != command.operating_company_uid:
-            raise BankingError(409, "company_scope", "This source account belongs to another operating company")
-        if row["currency_code"] != command.currency_code:
-            raise BankingError(
-                409, "source_changed", "This source account has a different currency"
-            )
-        return self.public_account(row)
+            for key in ("uid", "company_uid", "adapter_key", "currency_code")
+        } | {"masked_label": public_account_label(row)}
 
     def source(self, uid):
         row = self.store.one(
@@ -145,7 +104,7 @@ class Service:
             )
         )
         if not row:
-            raise BankingError(404, "unknown_connection", "Bank file connection is unavailable")
+            raise BankingError(404, "unknown_connection", "Bank connection is unavailable")
         source = self.source(row["source_uid"])
         if admit:
             installation, generation = self.erp.admit(actor)
@@ -168,12 +127,14 @@ class Service:
         )
 
     def connections(self, actor):
-        rows = self.store.rows(
+        query = (
             select(
                 SourceConnection.__table__,
                 SourceAccount.masked_label,
                 SourceAccount.adapter_key,
                 ProviderGrant.revoked.label("upstream_revoked"),
+                ProviderCheckpoint.completed_run_uid.label("completed_sync"),
+                ProviderCredential.mode,
             )
             .join(SourceAccount, SourceConnection.source_uid == SourceAccount.uid)
             .outerjoin(
@@ -181,13 +142,22 @@ class Service:
                 (ProviderGrant.connection_uid == SourceConnection.uid)
                 & (ProviderGrant.generation == SourceConnection.generation),
             )
+            .outerjoin(ProviderAuthorizationAttempt, ProviderAuthorizationAttempt.uid == ProviderGrant.attempt_uid)
+            .outerjoin(ProviderCheckpoint, ProviderCheckpoint.grant_uid == ProviderGrant.uid)
+            .outerjoin(ProviderCredential, ProviderCredential.uid == ProviderAuthorizationAttempt.credential_uid)
             .where(
                 SourceConnection.actor_uid == actor,
                 SourceAccount.environment_uid == self.config.scope,
             )
-            .order_by(SourceConnection.uid),
-            100,
+            .order_by(SourceConnection.uid)
         )
+        rows = []
+        page = self.store.rows(query, 100)
+        while page:
+            rows.extend(page)
+            if len(page) < 100:
+                break
+            page = self.store.rows(query.where(SourceConnection.uid > uuid(page[-1]["uid"])), 100)
         return [
             self.public_connection(
                 {**row, "state": "closing"}
@@ -198,11 +168,25 @@ class Service:
         ]
 
     def public_connection(self, row):
-        return {
+        result = {
             key: row[key]
-            for key in ("uid", "source_uid", "state", "generation", "masked_label", "adapter_key")
+            for key in ("uid", "source_uid", "state", "generation", "adapter_key")
             if key in row
         }
+        if "masked_label" in row:
+            result["masked_label"] = public_account_label(row)
+        if row.get("mode"):
+            result["mode"] = row["mode"]
+        if "adapter_key" in row:
+            online = row["adapter_key"] == DISTYRA_ADAPTER_KEY and row["state"] == "active"
+            result["sync_configuration"] = public_schedule(row) if online else {"mode": "off"}
+            result["schedule_revision"] = row.get("sync_revision")
+            result["last_window"] = row.get("last_window")
+        for field in ("linked_at", "last_synced_at"):
+            result[field] = instant(row[field]).astimezone(UTC).isoformat() if row.get(field) else None
+        if "completed_sync" in row:
+            result["has_synced"] = bool(row["completed_sync"] or row.get("last_synced_at"))
+        return result
 
     def _transition(self, row, proposed, **extra):
         return guarded(
@@ -217,13 +201,9 @@ class Service:
             "banking_connection",
         )
 
-    def open(self, actor, command, *, prepare_provider=None):
+    def open(self, actor, command, *, prepare_provider):
         installation, binding_generation = self.erp.admit(actor)
         source = self.source(command.source_account_uid)
-        if prepare_provider is None and source["adapter_key"] not in ADAPTERS:
-            raise BankingError(
-                422, "source_unavailable", "Authorize this account through its bank provider"
-            )
         if uuid(source["installation_uid"]) != installation:
             raise BankingError(404, "unknown_source", "Bank source account is unavailable")
         row = self.store.one(
@@ -239,19 +219,23 @@ class Service:
                 and row["binding_generation"] != binding_generation
             )
         ):
-            raise BankingError(409, "disconnect_pending", "Disconnect the prior file grant first")
+            raise BankingError(409, "disconnect_pending", "Disconnect the previous bank connection first")
         if row and (
             row["state"] == "active"
             or (row["state"] == "closed" and uuid(row["open_request_uid"]) == command.request_uid)
         ):
-            if prepare_provider is not None and row["state"] == "active":
+            if row["state"] == "active":
                 prepare_provider(row)
-            return self.public_connection(row)
+            return self.public_connection({**row, "adapter_key": source["adapter_key"]})
         if not row or row["state"] != "opening":
             values = dict(
                 generation=(row["generation"] + 1 if row else 1),
                 binding_generation=binding_generation,
                 open_request_uid=command.request_uid,
+                linked_at=None,
+                last_synced_at=None,
+                sync_plan=None, sync_revision=None, sync_start=None, sync_due=None,
+                sync_retry=None, sync_issue=None, last_window=None,
                 close_request_uid=None,
                 destination_uid=self.config.erp_release,
                 destination_origin=self.config.local_origin,
@@ -268,16 +252,19 @@ class Service:
                     **values,
                 )
                 self.transact([insert(SourceConnection).values(**row)])
-        if prepare_provider is not None:
-            prepare_provider(row)
         self.erp.fence(row, source, "open")
-        self.transact([self._transition(row, "active")])
-        return self.public_connection({**row, "state": "active"})
+        prepare_provider(row)
+        linked_at = now()
+        self.transact([self._transition(row, "active", linked_at=linked_at)])
+        return self.public_connection({
+            **row, "adapter_key": source["adapter_key"], "state": "active", "linked_at": linked_at,
+        })
 
     def close(self, actor, uid, command):
         row, source = self.connection(actor, uid, admit=False)
+        row = {**row, "adapter_key": source["adapter_key"]}
         if row["generation"] != command.expected_generation:
-            raise BankingError(409, "grant_changed", "The file grant has changed")
+            raise BankingError(409, "grant_changed", "The bank connection has changed")
         if row["state"] == "closed":
             return self.public_connection(row)
         if row["state"] != "closing":
@@ -308,124 +295,6 @@ class Service:
 
     def public_statement(self, row):
         return {key: row[key] for key in ("uid", "state", "row_count", "sha256")}
-
-    def upload(self, actor, connection_uid, adapter_key, content, confirm_account):
-        connection, source = self.connection(actor, connection_uid)
-        if adapter_key != source["adapter_key"] or not content or len(content) > MAX_BYTES:
-            raise BankingError(
-                422,
-                "invalid_statement",
-                "Select the account's adapter and a file of at most 10 MiB",
-            )
-        adapter = ADAPTERS[adapter_key]
-        file_digest = sha256(content).hexdigest()
-        query = select(StatementImport.__table__).where(
-            StatementImport.source_uid == uuid(source["uid"]),
-            StatementImport.sha256 == file_digest,
-        )
-        existing = self.store.one(query)
-        if existing and existing["state"] == "ready" and instant(existing["purge_after"]) > now():
-            return self.public_statement(existing)
-        if existing and existing["state"] == "staging" and instant(existing["lease_until"]) > now():
-            raise BankingError(409, "upload_in_progress", "The same statement is being validated")
-        try:
-            statement = adapter.parse_statement(content, self.config.fingerprint)
-            if (
-                statement.account_identifier
-                and self.config.fingerprint(statement.account_identifier) != source["fingerprint"]
-            ):
-                raise InvalidExport("The export belongs to a different bank account")
-            if statement.account_identifier is None and not confirm_account:
-                raise InvalidExport("Confirm that this export belongs to the selected account")
-        except (InvalidExport, ValueError) as exc:
-            raise BankingError(422, "invalid_statement", str(exc)) from exc
-        uid, attempt = uuid(existing["uid"]) if existing else uuid4(), uuid4()
-        stamp = now()
-        stage = dict(
-            state="staging",
-            row_count=len(statement.transactions),
-            attempt_uid=attempt,
-            account_validation="identifier_match"
-            if statement.account_identifier
-            else "operator_attested",
-            lease_until=stamp + timedelta(minutes=5),
-            purge_after=stamp + timedelta(days=30),
-        )
-        if existing:
-            self.transact(
-                [
-                    guarded(
-                        update(StatementImport)
-                        .where(
-                            StatementImport.uid == uid,
-                            StatementImport.attempt_uid == uuid(existing["attempt_uid"]),
-                        )
-                        .values(**stage)
-                        .returning(StatementImport.uid),
-                        "banking_staging",
-                    ),
-                    delete(StatementEntry).where(StatementEntry.statement_uid == uid),
-                ]
-            )
-        else:
-            self.transact(
-                [
-                    insert(StatementImport).values(
-                        uid=uid,
-                        source_uid=uuid(source["uid"]),
-                        created_by_uid=actor,
-                        sha256=file_digest,
-                        format=adapter.format,
-                        adapter_key=adapter_key,
-                        **stage,
-                    )
-                ]
-            )
-        lease = (
-            StatementImport.uid == uid,
-            StatementImport.attempt_uid == attempt,
-            StatementImport.state == "staging",
-        )
-        for group in batched(enumerate(statement.transactions, 1), 100, strict=False):
-            rows = []
-            for index, transaction in group:
-                evidence = transaction.model_dump(mode="json")
-                rows.append(
-                    dict(
-                        uid=uuid4(),
-                        statement_uid=uid,
-                        row_locator=index,
-                        evidence_sha256=digest(evidence),
-                        payload=evidence,
-                    )
-                )
-            self.transact(
-                [
-                    guarded(select(StatementImport.uid).where(*lease), "banking_staging"),
-                    insert(StatementEntry).values(rows),
-                ]
-            )
-        self.connection(actor, connection_uid)
-        self.transact(
-            [
-                guarded(
-                    select(SourceConnection.uid).where(
-                        SourceConnection.uid == uuid(connection["uid"]),
-                        SourceConnection.state == "active",
-                        SourceConnection.generation == connection["generation"],
-                    ),
-                    "banking_connection",
-                ),
-                guarded(
-                    update(StatementImport)
-                    .where(*lease)
-                    .values(state="ready")
-                    .returning(StatementImport.uid),
-                    "banking_staging",
-                ),
-            ]
-        )
-        return self.public_statement({"uid": uid, "sha256": file_digest, **stage, "state": "ready"})
 
     def purge_expired(self):
         cutoff = now()

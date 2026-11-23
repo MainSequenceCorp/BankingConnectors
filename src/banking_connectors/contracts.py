@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 CAPABILITY = "banking.transactions"
 CONNECTOR = "banking"
 BINDING = "banking.finance.bank-reconciliation"
+DISTYRA_ADAPTER_KEY = "distyra_connect_v1"
+# These identifiers remain in historical Finance evidence and connector grants.
+LEGACY_FILE_ADAPTER_KEYS = frozenset({"erste_george_json_v1", "reference_csv_v1"})
 DIGEST = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 MONEY = Annotated[str, Field(pattern=r"^-?(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?$", strict=True)]
 CURRENCY = Annotated[str, Field(pattern=r"^[A-Z]{3}$")]
@@ -40,15 +43,6 @@ class Transaction(Input):
         ):
             raise ValueError("Require a nonzero amount and a booking date for booked movements")
         return self
-
-
-class AccountInput(Input):
-    binding: Literal[BINDING]
-    operating_company_uid: UUID
-    adapter_key: str = Field(min_length=1, max_length=64)
-    account_identifier: str = Field(min_length=10, max_length=80)
-    currency_code: CURRENCY
-    label: str = Field(min_length=1, max_length=100)
 
 
 class ConnectionInput(Input):

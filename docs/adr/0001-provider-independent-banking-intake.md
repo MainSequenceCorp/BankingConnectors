@@ -4,6 +4,11 @@
 
 **Date** 18 November 2026
 
+**Update, 23 November 2026.** [Distyra Connect](0002-distyra-connect-provider.md)
+is the only provider for new connections. The retired manual statement workflow
+below records the original design. Existing import evidence and Finance records
+remain readable under their existing retention rules.
+
 ## Decision and pilot scope
 
 Build a separate Python FastAPI service in `MainSequenceCorp/BankingConnectors`.
@@ -509,12 +514,10 @@ evidence. Commit received observations and the checkpoint atomically in the
 connector store. Page with opaque cursors, bounded overlap and explicit
 backfill. Finance review and accounting use the same intake contract.
 
-Use [Distyra Connect](0002-distyra-connect-provider.md) for the first live
-provider pilot. Its independent package, bank onboarding, pricing and
-local acceptance cases are specified in ADR 0002. Prove account coverage,
-consent renewal, pagination, stable transaction identifiers and duplicate
-handling using the same already-mapped Finance account. Customer-account
-onboarding and access terms require separate approval.
+[Distyra Connect](0002-distyra-connect-provider.md) supplies bank discovery,
+account-holder consent and transaction sync for business accounts. ADR 0002
+defines the provider boundary and the credential modes. Finance maps each
+authorized account explicitly and continues to own review and posting.
 
 ## Pilot implementation
 
@@ -532,8 +535,8 @@ reference CSV duplicate linking and retirement with an outstanding review.
 The browser used the same APIs to allocate a further €7, save a counterparty
 mapping and disconnect at mobile width.
 
-[The local setup and JSON profile](../../README.md) describe the synthetic export
-fixture, retention command and remaining real-export verification gate.
+The [local setup](../../README.md) describes the current connector configuration
+and the retention command for historical imports.
 
 ## Implementation checklist
 

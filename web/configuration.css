@@ -1,0 +1,20 @@
+.banking-account-list .cc-resource-list-page__card {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  color: inherit;
+}
+
+.banking-sync-configuration .cc-resource-icon-label-cell__label-text,
+.banking-sync-configuration .cc-resource-icon-label-cell__meta {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.banking-actions {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--application-card-header-gap);
+  min-inline-size: 0;
+}
