@@ -107,3 +107,7 @@ execution:
       run_job: register-banking
       image_from: image
       needs: [api, site]
+    verify-sync:
+      run_job: transaction-sync
+      image_from: image
+      needs: [register]

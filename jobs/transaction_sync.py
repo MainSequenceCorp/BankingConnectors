@@ -31,12 +31,12 @@ def hosted_batch():
     ctx = require_code_repository_branch_context("Scheduled Banking Job")
     if not ctx.is_authenticated_runtime:
         raise RuntimeError("A platform Job workload is required")
-    releases = ResourceRelease.filter(name="banking", release_kind="fastapi", timeout=12)
+    releases = ResourceRelease.filter(code_repository_branch_uid=ctx.code_repository_branch_uid,
+                                      release_kind="fastapi", timeout=12)
     matched = [
         r
         for r in releases
         if r.code_repository_branch_uid == ctx.code_repository_branch_uid
-        and r.name == "banking"
         and r.release_kind == "fastapi"
     ]
     if len(matched) != 1:

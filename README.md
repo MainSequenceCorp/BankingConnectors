@@ -91,6 +91,8 @@ sandbox key and a loopback protocol fixture. Configure
 to be added to the allowlist. See the [setup guide](docs/setup.md) for the
 account-holder authorization steps.
 
+Production builds third-party wheels from the root `requirements.txt` before the repository source is available. The API and Jobs load the three private Python wheels from `vendor/` in the source layer. Regenerate the requirements with the command in its header and rebuild the corresponding vendored wheel when a private package changes.
+
 The automated Finance test uses isolated SQLite and the loopback protocol
 fixture. Set `ERP_BANKING_CONNECTOR_PROJECT` to this checkout when running it
 from the ERP API checkout.

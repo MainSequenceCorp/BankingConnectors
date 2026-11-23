@@ -11,7 +11,6 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from erp_connector_base.manifest import connector_manifest as build_manifest
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -20,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mainsequence.client import User
 from mainsequence.client.exceptions import BadRequestError
 from mainsequence.server.fastapi import install_request_identity
+from src.banking_connectors.connector_base import connector_manifest as build_manifest
 from src.banking_connectors.contracts import (
     BINDING,
     CAPABILITY,

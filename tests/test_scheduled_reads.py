@@ -1,9 +1,10 @@
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest import TestCase
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from jobs.transaction_sync import hosted_batch
 from pydantic import ValidationError
 from sqlalchemy import create_engine, insert, update
 
@@ -18,6 +19,23 @@ def stamp(day, hour=0, minute=0):
 
 
 class SubscriptionTests(TestCase):
+    def test_hosted_job_calls_its_branch_api_with_the_platform_assigned_name(self):
+        branch = str(uuid4())
+        release = Mock(code_repository_branch_uid=branch, release_kind="fastapi")
+        release.name = "app"
+        release.request.return_value.json.return_value = {"completed": 0, "cursor": None}
+        context = SimpleNamespace(is_authenticated_runtime=True, code_repository_branch_uid=branch)
+        with (
+            patch("mainsequence.code_repository_context.require_code_repository_branch_context", return_value=context),
+            patch("mainsequence.client.ResourceRelease.filter", return_value=[release]) as resolve,
+        ):
+            self.assertEqual(hosted_batch()(None)["completed"], 0)
+            resolve.assert_called_once_with(code_repository_branch_uid=branch, release_kind="fastapi", timeout=12)
+            self.assertEqual(release.request.call_args.args, ("POST", "/api/connector/v1/scheduled-reads/run/"))
+            resolve.return_value = [release, release]
+            with self.assertRaisesRegex(RuntimeError, "resolve the Banking API"):
+                hosted_batch()
+
     def test_one_runner_reads_only_due_subscriptions(self):
         engine = create_engine("sqlite://")
         self.addCleanup(engine.dispose)
