@@ -43,18 +43,18 @@ flowchart LR
 
 **ERP owns connector installation.** An installation identifies one approved
 connector API in an Organization Environment. The ERP registration tooling
-assigns the stable `installation_uid` and records the exact Main Sequence
-FastAPI `ResourceRelease` UID in the Environment's runtime `connectors.yaml`.
+stores a stable internal `installation_uid`. The Environment's runtime
+`connectors.yaml` names the approved Main Sequence FastAPI `ResourceRelease`.
 The published registry owns install and retire decisions. Shared ERP Settings
 enables individual workflow bindings. BankingConnectors references the
 ERP-issued installation UID to scope accounts, grants and evidence.
 
-Register `banking` with `erp.connector@v1` and bind
-`finance.banking-transactions` to the `banking.transactions` capability and
-the `bank-reconciliation` workflow. Add a compatible connector through
-runtime publication once the workflow exists. The API release and
-installation stay configured when their binding is disabled. The ERP build
-requires no banking release, and Finance works with an empty registry.
+Register `banking` with the `finance.bank-reconciliation` workflow. ERP
+validates the connector manifest's `erp.connector@v1` contract and
+`banking.transactions` capability. Its publisher assigns the installation
+identity and derives the binding key `banking.finance.bank-reconciliation`.
+The release stays configured while the workflow is disabled in Settings.
+Finance works with an empty registry.
 
 ```yaml
 schema_version: 1
@@ -62,14 +62,8 @@ environment_uid: "00000000-0000-4000-8000-000000000001"
 connectors:
   banking:
     release_uid: "00000000-0000-4000-8000-000000000002"
-    installation_uid: "00000000-0000-4000-8000-000000000003"
-    contract: erp.connector@v1
-bindings:
-  finance.banking-transactions:
-    connector: banking
-    capability: banking.transactions
-    module: finance
-    workflow: bank-reconciliation
+    workflows:
+      - finance.bank-reconciliation
 ```
 
 These UUIDs are placeholders. ERP's runtime publisher validates the actual
@@ -94,7 +88,7 @@ bindings. It carries no adapter import paths or executable code.
 | Repository | Implementation location and owner |
 | --- | --- |
 | BankingConnectors | `api/app/main.py` serves shared connector routes. Within `src/banking_connectors/`, `contracts/` holds wire models and fixtures, `adapters/` holds the interface and implementations, `commands.py` implements operator provisioning, and `metatables/`, `migrations/` and `services/` own the source store and lifecycle. |
-| MainSequenceCRMAPI | `api/erp/finance/` serves banking management and Finance intake. `src/erp/finance/banking/` owns matching and guarded transaction plans, with models and additive revisions in the existing Finance MetaTables provider. The shared ERP Settings API owns registration and admission. |
+| MainSequenceERPAPI | `api/erp/finance/` serves banking management and Finance intake. `src/erp/finance/banking.py` owns matching and guarded transaction plans, with models and additive revisions in the existing Finance MetaTables provider. The shared ERP Settings API owns registration and admission. |
 | ERP frontend | `src/erp/finance/` owns **Finance → Bank reconciliation**. Shared **Settings → Connectors** lists and enables the installation. Finance documents account mapping, uploading, review, errors, disconnect and recovery. |
 
 Deploy the connector independently after local verification and approval.
@@ -132,12 +126,14 @@ supplied by a caller carries no admission authority.
 | `StatementEntry` · `statement_entry` | `uid, statement_uid, row_locator, evidence_sha256, normalized_payload, booking_status, booked_on?, created_at`. UQ `(statement_uid, row_locator)`. Row locator is the adapter-defined 1-based transaction ordinal in the accepted file. Store one row per booking. Use date and ordinal indexes for paging. |
 | `ConnectorOperation` · `connector_operation` | `uid, environment_uid, installation_uid, actor_uid, operation, request_uid, request_sha256, connection_uid?, state, created_at, completed_at?`. UQ `(environment_uid, installation_uid, actor_uid, operation, request_uid)`. Retrying an open or disconnect resumes the original action. A changed digest with the same request UID conflicts. |
 
-For the pilot, publish the ERP installation first. A connector provisioning
-command validates the existing ERP registration and the operator's company
-authority, then creates a source account for that operating company and
-installation. Its account identifier and currency arrive through private
-standard input. Finance's operator selects that source account from an
-authorized listing and confirms its mapping to the canonical `BankAccount`.
+Banking starts and registers independently of company setup. In Configure, an
+authorized operator chooses an active ERP operating company for each new account.
+An empty directory displays an empty state and leaves account creation disabled.
+The connector validates the selected company through ERP and stores its UID on
+`SourceAccount.company_uid`. Provider consent uses the selected company on its
+credential record. A repeated account identity cannot be reassigned to a
+different company. Finance's operator confirms the mapping to a canonical
+`BankAccount` for that same company.
 An export with an account identifier must match the provisioned account. When an
 accepted profile omits it, require the operator to explicitly confirm the
 single-account export and record that attestation on the import.
@@ -227,12 +223,14 @@ Reuse Base's operating companies, parties and currencies. Reuse Finance's
 `Invoice`, `Payment`, `Allocation`, `Posting` and `AuditEvent`. Bank
 movements preserve evidence. Payment remains the accounting aggregate.
 Invoice settlement continues to follow posted allocations and remaining
-balance. Finance's current route permissions are module-wide, so banking
-admission must enforce a company scope explicitly before returning source
-accounts, invoices, parties or operations. A pilot provisioning policy
-limits the installation to the verified operating company. A later rollout
-must prove membership and workload isolation for every configured company.
-[Finance API ADR](https://github.com/MainSequenceCorp/MainSequenceCRMAPI/blob/main/engineering/finance/adr/0001-finance-api.md)
+balance. Finance's route permissions apply at the module level. Each canonical
+`BankAccount.company_uid` has a foreign key to the Base operating company.
+The connector stores the same UID as an ERP-validated reference across the
+service boundary. An installation can serve multiple companies. Reconciliation
+derives company scope from the mapped account and checks it against the
+connector's evidence. Invoice and payment matching uses the same company.
+Existing account UIDs and company associations survive the schema migration.
+[Finance API ADR](https://github.com/MainSequenceCorp/MainSequenceERPAPI/blob/main/engineering/finance/adr/0001-finance-api.md)
 
 ```mermaid
 erDiagram
@@ -346,7 +344,8 @@ connection, grant generation and next row ordinal.
 | --- | --- |
 | Connector `GET /api/connector/v1/manifest/` | Declares connector `banking`, contracts, `banking.transactions`, supported adapters and `statement_upload` mode. |
 | Connector `GET /api/connector/v1/connections/` | Lists the verified person's mapped and authorized connection states, including pending disconnect. |
-| Connector `GET /api/connector/v1/banking/source-accounts/` | Lists provisioned source account UIDs, masked labels, adapter and currency for the admitted company. Supports Finance source mapping before a file connection exists. |
+| Connector `GET /api/connector/v1/operating-companies/` | List active ERP companies for the authorized configuration operator. Account creation revalidates the selected UID. |
+| Connector `GET /api/connector/v1/banking/source-accounts/` | Lists source account UIDs, masked labels, owning company, adapter and currency for the admitted installation. Supports Finance source mapping before a file connection exists. |
 | Connector `POST /api/connector/v1/connections/` | `{binding_key, source_account_uid, request_uid}`. Confirms the Finance mapping and file access, then opens the exact Finance grant fence. Return connection UID and state. |
 | Connector `POST /api/connector/v1/banking/statements/` | Multipart `connection_uid, adapter_key, file, confirm_account?`. Return `{statement_uid, state, row_count, booking_from, booking_through, diagnostics}`. `GET …/statements/{uid}/` recovers status when the UID is known. Re-upload the same bytes for the same account after a lost initial response. |
 | Connector `POST /api/connector/v1/sources/banking.transactions/preview/` | `{binding_key, connection_uid, statement_uid, cursor?, limit}`. Returns reviewable normalized row summaries and per-row resolve and commit claims with separate purposes and bounded permitted action sets. |
@@ -374,7 +373,7 @@ source evidence, candidate parties and invoices, remaining balance and
 allocation amounts. Use `finance.configure` for account and mapping
 management, `finance.read` for review and browsing, `finance.write` for
 recording evidence and linking, and `finance.post` for posting or allocating,
-with company admission on every operation.
+with company matching on source mappings, evidence, and reconciliation targets.
 
 ```mermaid
 sequenceDiagram
@@ -510,11 +509,31 @@ evidence. Commit received observations and the checkpoint atomically in the
 connector store. Page with opaque cursors, bounded overlap and explicit
 backfill. Finance review and accounting use the same intake contract.
 
-Evaluate direct bank account access, Enable Banking or finAPI using the
-same already-mapped account. Prove bank coverage, consent renewal,
-pagination, stable transaction identifiers and duplicate handling before
-provider selection. Customer-account onboarding and access terms require
-separate approval. [Enable Banking accounts API](https://enablebanking.com/accounts-api/) · [finAPI Access](https://documentation.finapi.io/access)
+Use [Distyra Connect](0002-distyra-connect-provider.md) for the first live
+provider pilot. Its independent package, bank onboarding, pricing and
+local acceptance cases are specified in ADR 0002. Prove account coverage,
+consent renewal, pagination, stable transaction identifiers and duplicate
+handling using the same already-mapped Finance account. Customer-account
+onboarding and access terms require separate approval.
+
+## Pilot implementation
+
+The local pilot stores the open and close request IDs, original ERP target and
+delivery state on `SourceConnection`. It uses one Finance destination per grant.
+Finance stores its accepted evidence and operation outcome in the same guarded
+transaction as the accounting writes. The reference CSV adapter exercises a
+second input format under the same workflow.
+
+The private SQLite run began with an empty connector registry, published the
+simple YAML and enabled the Finance workflow in shared Settings. The ERP HTTP
+test posted €120 and allocated €100 and €15. It verified the remaining €5,
+balanced postings, rollback of an excessive allocation, replay, recovery,
+reference CSV duplicate linking and retirement with an outstanding review.
+The browser used the same APIs to allocate a further €7, save a counterparty
+mapping and disconnect at mobile width.
+
+[The local setup and JSON profile](../../README.md) describe the synthetic export
+fixture, retention command and remaining real-export verification gate.
 
 ## Implementation checklist
 
@@ -555,7 +574,7 @@ separate approval. [Enable Banking accounts API](https://enablebanking.com/accou
   state and Finance fences. Test commit-before-close, close-before-commit,
   close-before-open, outage and restart, late open, old review after
   reconnect and registry replacement.
-- [ ] **B09 · Portability.** Add a separately specified reference CSV
+- [x] **B09 · Portability.** Add a separately specified reference CSV
   adapter and fixture for the same transactions. Load it through the
   connector adapter catalog and the same ERP installation and binding.
   Demonstrate that overlapping evidence attaches to existing movements

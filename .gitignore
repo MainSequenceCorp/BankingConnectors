@@ -1,6 +1,12 @@
 .env
+.env.*
 .venv
 __pycache__/
 *.pyc
 .DS_Store
 *.egg-info/
+build/
+
+node_modules/
+dist/
+*.tsbuildinfo

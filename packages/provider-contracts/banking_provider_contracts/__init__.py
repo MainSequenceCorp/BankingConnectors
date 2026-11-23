@@ -1,0 +1,73 @@
+"""Provider interfaces consumed by BankingConnectors and its optional wheels."""
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Protocol
+
+
+class ProviderError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code = status, code
+
+
+@dataclass(frozen=True)
+class Account:
+    reference: str
+    stable_key: str | None
+    stable_basis: str | None
+    label: str | None
+    currency: str | None
+    masked_identifier: str | None
+    ambiguous: bool
+
+
+@dataclass(frozen=True)
+class Consent:
+    reference: str
+    bank: str
+    status: str
+    expires_at: datetime | None
+
+
+@dataclass(frozen=True)
+class Authorization:
+    reference: str
+    url: str
+
+
+@dataclass(frozen=True)
+class Observation:
+    identity: str | None
+    transaction: dict | None
+    diagnostic: str | None = None
+
+
+@dataclass(frozen=True)
+class Page:
+    observations: tuple[Observation, ...]
+    continuation: str | None
+    complete: bool
+    incomplete: bool
+    remaining: int | None
+
+
+class BankAdapterV1(Protocol):
+    contract_major: int
+    key: str
+    adapter_key: str
+    label: str
+    sandbox_key_env: str
+    authorization_hosts: tuple[str, ...]
+
+    @staticmethod
+    def valid_sandbox_key(value: str) -> bool: ...
+
+    def banks(self, country: str) -> list[dict]: ...
+    def start(self, country: str, bank: str, request_id: str) -> Authorization: ...
+    def consent(self, reference: str, country: str, bank: str) -> Consent: ...
+    def accounts(self, reference: str) -> list[Account]: ...
+    def transactions(
+        self, reference: str, account: str, start: date, through: date, continuation: str | None
+    ) -> Page: ...
+    def revoke(self, reference: str, request_id: str) -> None: ...
