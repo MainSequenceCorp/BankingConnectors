@@ -53,6 +53,8 @@ up to 100 expired imports. The command retains the import identity and digest.
 
 The hosted Banking API resolves the active MetaTables DataSource and the ERP release in its Environment. The API reads the provider credential `DYSTRA_API_KEY` and one Banking-owned secret, `BANKING_CLAIM_KEY`. Preserve the claim key across deployments to keep existing consents and private transaction evidence usable. Accounts match on the identifier supplied by the provider, within the installation, provider, mode, bank and currency. Older local installations reuse their existing matching key when upgrading historical records. The scheduled Job calls the Banking API with its workload identity.
 
+Publish the Production branch from a personal GitHub account linked to Main Sequence. The platform uses that identity to authorize the API’s declared access to the ERP and MetaTables branches and its two secrets. After the branch reconciles, publish a release tag matching `vX.Y.Z-connector`.
+
 The local `jobs/register_connector.py` publishes the verified Banking configuration site after this repository's API and site deploy. Existing keys, releases and migration providers belong to this repository. The [connector authoring guide](https://github.com/MainSequenceCorp/ERPConnectorBase/blob/main/docs/build-a-connector.md) documents the shared registration protocol and package build. See [provider setup](docs/setup.md) for account configuration.
 
 ## Bank connection setup
