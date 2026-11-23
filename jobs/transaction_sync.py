@@ -29,8 +29,7 @@ def banking_release():
     from src.banking_connectors.connector_base import require_job_context
 
     ctx, _ = require_job_context("Scheduled Banking Job")
-    releases = ResourceRelease.filter(code_repository_branch_uid=ctx.code_repository_branch_uid,
-                                      release_kind="fastapi", timeout=12)
+    releases = ResourceRelease.filter(release_kind="fastapi", timeout=12)
     matched = [
         r
         for r in releases

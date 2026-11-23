@@ -32,7 +32,7 @@ class SubscriptionTests(TestCase):
             patch("mainsequence.client.ResourceRelease.filter", return_value=[release]) as resolve,
         ):
             self.assertEqual(hosted_batch()(None)["completed"], 0)
-            resolve.assert_called_once_with(code_repository_branch_uid=branch, release_kind="fastapi", timeout=12)
+            resolve.assert_called_once_with(release_kind="fastapi", timeout=12)
             self.assertEqual(release.request.call_args.args, ("POST", "/api/connector/v1/scheduled-reads/run/"))
             resolve.return_value = [release, release]
             with self.assertRaisesRegex(RuntimeError, "resolve the Banking API"):
@@ -51,9 +51,10 @@ class SubscriptionTests(TestCase):
             patch("mainsequence.code_repository_context.require_code_repository_branch_context", return_value=ctx),
             patch("mainsequence.client.User.get_authenticated_user_details", return_value=caller),
             patch("mainsequence.client.ResourceRelease.filter", return_value=[release]),
-            patch("mainsequence.client.Job.filter", return_value=[job]),
+            patch("mainsequence.client.Job.filter", return_value=[job]) as find_job,
         ):
             self.assertIs(required_sync_job(), job)
+            find_job.assert_called_once_with(name="Banking transaction sync", timeout=10)
             with patch.object(release, "workload_user_uid", str(uuid4())), self.assertRaises(BankingError):
                 required_sync_job()
 

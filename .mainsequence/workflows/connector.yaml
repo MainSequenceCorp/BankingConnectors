@@ -111,4 +111,4 @@ execution:
     verify-sync:
       run_job: transaction-sync
       image_from: image
-      needs: [register]
+      needs: [api]

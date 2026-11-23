@@ -26,13 +26,11 @@ def required_sync_job():
             caller = User.get_authenticated_user_details()
             if not caller.uid or caller.is_active is False:
                 raise ValueError("A hosted Banking API workload is required")
-            releases = ResourceRelease.filter(code_repository_branch_uid=ctx.code_repository_branch_uid,
-                                              release_kind="fastapi", timeout=10)
+            releases = ResourceRelease.filter(release_kind="fastapi", timeout=10)
             if not any(r.workload_user_uid == caller.uid and r.code_repository_branch_uid == ctx.code_repository_branch_uid for r in releases):
                 raise ValueError("The API workload does not own this Banking release")
         jobs = Job.filter(
             name="Banking transaction sync",
-            code_repository_branch_uid=ctx.code_repository_branch_uid,
             timeout=10,
         )
         matches = [
@@ -48,8 +46,8 @@ def required_sync_job():
         ]
         if len(matches) == 1:
             return matches[0]
-    except Exception:
-        log.warning("Could not resolve the Banking transaction sync Job")
+    except Exception as exc:
+        log.warning("Could not resolve the Banking transaction sync Job (%s)", type(exc).__name__)
     raise BankingError(
         503, "schedule_unavailable", "Automatic sync is unavailable in this environment."
     )
