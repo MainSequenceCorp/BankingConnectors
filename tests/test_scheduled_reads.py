@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from jobs.transaction_sync import hosted_batch
+from jobs.transaction_sync import main as run_sync_job
 from pydantic import ValidationError
 from sqlalchemy import create_engine, insert, update
 
@@ -42,19 +43,27 @@ class SubscriptionTests(TestCase):
         ctx = SimpleNamespace(code_repository_branch_uid=branch, organization_environment_uid=scope,
                               is_authenticated_runtime=False)
         caller = SimpleNamespace(identity_type="workload", is_active=True, uid=actor_uid, resource_release_uid=api_uid)
-        release = SimpleNamespace(uid=api_uid, workload_user_uid=actor_uid)
+        release = SimpleNamespace(uid=api_uid, workload_user_uid=actor_uid, code_repository_branch_uid=branch)
         job = SimpleNamespace(code_repository_branch_uid=branch, organization_environment_uid=scope,
                               execution_path="jobs/transaction_sync.py", workload_user_uid=str(uuid4()), image_status="ready",
                               task_schedule=SimpleNamespace(schedule=SimpleNamespace(expression="0 0 * * *")))
         with (
             patch("mainsequence.code_repository_context.require_code_repository_branch_context", return_value=ctx),
-            patch("src.banking_connectors.scheduled_reads.authenticated_workload_user", return_value=caller),
+            patch("mainsequence.client.User.get_authenticated_user_details", return_value=caller),
             patch("mainsequence.client.ResourceRelease.filter", return_value=[release]),
             patch("mainsequence.client.Job.filter", return_value=[job]),
         ):
             self.assertIs(required_sync_job(), job)
             with patch.object(release, "workload_user_uid", str(uuid4())), self.assertRaises(BankingError):
                 required_sync_job()
+
+    def test_release_check_reads_only_the_readiness_endpoint(self):
+        release = Mock()
+        release.request.return_value.json.return_value = {"ready": True}
+        with patch("sys.argv", ["transaction_sync.py"]), patch("jobs.transaction_sync.banking_release", return_value=release):
+            run_sync_job()
+        release.request.assert_called_once()
+        self.assertEqual(release.request.call_args.args, ("GET", "/api/connector/v1/scheduled-reads/readiness/"))
 
     def test_one_runner_reads_only_due_subscriptions(self):
         engine = create_engine("sqlite://")

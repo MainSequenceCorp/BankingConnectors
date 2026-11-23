@@ -293,14 +293,25 @@ def create_app(*, local=False):
             required_sync_job()
         return settings(provider_for("distyra", cleanup=command.frequency == "off"), actor, uid, command)
 
-    @application.post(ROOT + "/scheduled-reads/run/", include_in_schema=False)
-    def scheduled_reads(request: Request, command: ScheduledBatch):
-        if local or getattr(request.state, "organization_environment_uid", None) != str(current().config.scope):
+    def scheduled_service(request: Request):
+        if local:
+            raise BankingError(403, "forbidden", "The Banking Job workload is required")
+        service = current()
+        if getattr(request.state, "organization_environment_uid", None) != str(service.config.scope):
             raise BankingError(403, "forbidden", "The Banking Job workload is required")
         job = required_sync_job()
         if str(User.get_logged_user().uid) != str(job.workload_user_uid):
             raise BankingError(403, "forbidden", "The Banking Job workload is required")
-        return run_batch(current(), provider_for, command.cursor, limit=1)
+        return service
+
+    @application.get(ROOT + "/scheduled-reads/readiness/", include_in_schema=False)
+    def scheduled_readiness(request: Request):
+        scheduled_service(request)
+        return {"ready": True}
+
+    @application.post(ROOT + "/scheduled-reads/run/", include_in_schema=False)
+    def scheduled_reads(request: Request, command: ScheduledBatch):
+        return run_batch(scheduled_service(request), provider_for, command.cursor, limit=1)
 
     @application.post(ROOT + "/connections/{uid}/disconnect/")
     def disconnect(request: Request, uid: UUID, command: CloseInput):

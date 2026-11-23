@@ -61,6 +61,7 @@ resources:
     spec:
       name: Banking transaction sync
       execution_path: jobs/transaction_sync.py
+      scheduled_command_args: ["--sync"]
       cpu_request: "0.5"
       memory_request: "1"
       max_runtime_seconds: 1800

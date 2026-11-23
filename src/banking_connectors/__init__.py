@@ -6,7 +6,7 @@ from pathlib import Path
 
 _vendor = Path(__file__).resolve().parents[2] / "vendor"
 for _module, _version in (
-    ("erp_connector_base", "0.1.4"),
+    ("erp_connector_base", "0.1.5"),
     ("banking_provider_contracts", "1.1.0"),
     ("banking_provider_distyra", "0.2.0"),
 ):

@@ -24,7 +24,7 @@ def local_batch():
     return lambda cursor: run_batch(base, provider_for, cursor)
 
 
-def hosted_batch():
+def banking_release():
     from mainsequence.client import ResourceRelease
     from src.banking_connectors.connector_base import require_job_context
 
@@ -40,8 +40,14 @@ def hosted_batch():
     if len(matched) != 1:
         raise RuntimeError("Could not resolve the Banking API on the Job branch")
 
+    return matched[0]
+
+
+def hosted_batch():
+    release = banking_release()
+
     def read(cursor):
-        response = matched[0].request(
+        response = release.request(
             "POST",
             "/api/connector/v1/scheduled-reads/run/",
             json={"cursor": cursor},
@@ -58,8 +64,20 @@ def hosted_batch():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--local", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local", action="store_true")
+    mode.add_argument("--sync", action="store_true", help="Process the shared schedule's due accounts")
     args = parser.parse_args()
+    if not args.local and not args.sync:
+        response = banking_release().request(
+            "GET", "/api/connector/v1/scheduled-reads/readiness/", timeout=180, ready_timeout=60,
+            idempotent=True, allow_redirects=False,
+        )
+        response.raise_for_status()
+        if response.json() != {"ready": True}:
+            raise RuntimeError("Banking did not confirm Job readiness")
+        print("Banking Job verified its API and storage access.", flush=True)
+        return
     read = local_batch() if args.local else hosted_batch()
     cursor = None
     completed = deferred = 0
