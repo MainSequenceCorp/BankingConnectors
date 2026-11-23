@@ -17,11 +17,19 @@ log = logging.getLogger(__name__)
 
 
 def required_sync_job():
-    from mainsequence.client import Job
+    from mainsequence.client import Job, ResourceRelease, User
     from mainsequence.code_repository_context import require_code_repository_branch_context
 
     try:
         ctx = require_code_repository_branch_context("Banking transaction sync")
+        if not ctx.is_authenticated_runtime:
+            caller = User.get_authenticated_user_details()
+            if caller.identity_type != "workload" or not caller.is_active or not caller.resource_release_uid:
+                raise ValueError("A hosted Banking API workload is required")
+            releases = ResourceRelease.filter(code_repository_branch_uid=ctx.code_repository_branch_uid,
+                                              release_kind="fastapi", timeout=10)
+            if not any(r.uid == caller.resource_release_uid and r.workload_user_uid == caller.uid for r in releases):
+                raise ValueError("The API workload does not own this Banking release")
         jobs = Job.filter(
             name="Banking transaction sync",
             code_repository_branch_uid=ctx.code_repository_branch_uid,
@@ -38,7 +46,7 @@ def required_sync_job():
             and job.task_schedule
             and getattr(job.task_schedule.schedule, "expression", None) == "0 0 * * *"
         ]
-        if ctx.is_authenticated_runtime and len(matches) == 1:
+        if len(matches) == 1:
             return matches[0]
     except Exception:
         log.warning("Could not resolve the Banking transaction sync Job")

@@ -10,8 +10,9 @@ from sqlalchemy import create_engine, insert, update
 
 from src.banking_connectors.contracts import BINDING
 from src.banking_connectors.models import Base, SourceAccount, SourceConnection
+from src.banking_connectors.runtime import BankingError
 from src.banking_connectors.schedule import ScheduleChange, after_window, proposed, public_schedule
-from src.banking_connectors.scheduled_reads import ScheduledRead, run_batch
+from src.banking_connectors.scheduled_reads import ScheduledRead, required_sync_job, run_batch
 
 
 def stamp(day, hour=0, minute=0):
@@ -26,7 +27,7 @@ class SubscriptionTests(TestCase):
         release.request.return_value.json.return_value = {"completed": 0, "cursor": None}
         context = SimpleNamespace(is_authenticated_runtime=True, code_repository_branch_uid=branch)
         with (
-            patch("mainsequence.code_repository_context.require_code_repository_branch_context", return_value=context),
+            patch("src.banking_connectors.connector_base.require_job_context", return_value=(context, str(uuid4()))),
             patch("mainsequence.client.ResourceRelease.filter", return_value=[release]) as resolve,
         ):
             self.assertEqual(hosted_batch()(None)["completed"], 0)
@@ -35,6 +36,25 @@ class SubscriptionTests(TestCase):
             resolve.return_value = [release, release]
             with self.assertRaisesRegex(RuntimeError, "resolve the Banking API"):
                 hosted_batch()
+
+    def test_job_lookup_requires_a_verified_release_when_context_comes_from_git(self):
+        branch, scope, api_uid, actor_uid = (str(uuid4()) for _ in range(4))
+        ctx = SimpleNamespace(code_repository_branch_uid=branch, organization_environment_uid=scope,
+                              is_authenticated_runtime=False)
+        caller = SimpleNamespace(identity_type="workload", is_active=True, uid=actor_uid, resource_release_uid=api_uid)
+        release = SimpleNamespace(uid=api_uid, workload_user_uid=actor_uid)
+        job = SimpleNamespace(code_repository_branch_uid=branch, organization_environment_uid=scope,
+                              execution_path="jobs/transaction_sync.py", workload_user_uid=str(uuid4()), image_status="ready",
+                              task_schedule=SimpleNamespace(schedule=SimpleNamespace(expression="0 0 * * *")))
+        with (
+            patch("mainsequence.code_repository_context.require_code_repository_branch_context", return_value=ctx),
+            patch("mainsequence.client.User.get_authenticated_user_details", return_value=caller),
+            patch("mainsequence.client.ResourceRelease.filter", return_value=[release]),
+            patch("mainsequence.client.Job.filter", return_value=[job]),
+        ):
+            self.assertIs(required_sync_job(), job)
+            with patch.object(release, "workload_user_uid", str(uuid4())), self.assertRaises(BankingError):
+                required_sync_job()
 
     def test_one_runner_reads_only_due_subscriptions(self):
         engine = create_engine("sqlite://")

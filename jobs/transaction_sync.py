@@ -26,11 +26,9 @@ def local_batch():
 
 def hosted_batch():
     from mainsequence.client import ResourceRelease
-    from mainsequence.code_repository_context import require_code_repository_branch_context
+    from src.banking_connectors.connector_base import require_job_context
 
-    ctx = require_code_repository_branch_context("Scheduled Banking Job")
-    if not ctx.is_authenticated_runtime:
-        raise RuntimeError("A platform Job workload is required")
+    ctx, _ = require_job_context("Scheduled Banking Job")
     releases = ResourceRelease.filter(code_repository_branch_uid=ctx.code_repository_branch_uid,
                                       release_kind="fastapi", timeout=12)
     matched = [
