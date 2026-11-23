@@ -46,12 +46,18 @@ class SourceAccount(Private, PlatformManagedMetaTable, Base):
     )
     __table_args__ = (
         UniqueConstraint("environment_uid", "installation_uid", "adapter_key", "fingerprint"),
+        Index("ux_banking_provider_account", "environment_uid", "installation_uid", "provider",
+              "provider_mode", "provider_bank", "currency_code", "provider_account_key", unique=True),
     )
     environment_uid: Mapped[UUID] = col("ERP Environment", Uuid())
     installation_uid: Mapped[UUID] = col("ERP connector installation", Uuid())
     company_uid: Mapped[UUID] = col("ERP operating company UID", Uuid())
     adapter_key: Mapped[str] = col("File adapter key", String(64))
-    fingerprint: Mapped[str] = col("Keyed account fingerprint", String(64))
+    fingerprint: Mapped[str] = col("Stable Finance source reference", String(64))
+    provider: Mapped[str | None] = col("Banking provider", String(64))
+    provider_mode: Mapped[str | None] = col("Provider environment mode", String(16))
+    provider_bank: Mapped[str | None] = col("Bank in the provider directory", String(128))
+    provider_account_key: Mapped[str | None] = col("Account identifier supplied by the provider", String(512))
     masked_label: Mapped[str] = col("User label with masked account suffix", String(128))
     currency_code: Mapped[str] = col("Account currency", String(3))
 

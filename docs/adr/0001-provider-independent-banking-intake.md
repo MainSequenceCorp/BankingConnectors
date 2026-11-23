@@ -590,3 +590,21 @@ and the retention command for historical imports.
   adapter and its consent, credential, sync run, checkpoint and revocation
   models. Verify local sandbox or approved own-account access and prove
   provider migration using the same canonical bank account.
+- [ ] **B12 · Remove `BANKING_ACCOUNT_KEY`.** Match an account directly by
+  the identifier its provider guarantees across consents, scoped to its
+  Environment, installation, provider, mode, bank and currency. A changed or
+  missing identifier requires separate evidence before reusing an existing link.
+  Migrate existing links in place so their Finance mappings, consent history
+  and sync schedules survive. Migrate the key's other uses in transaction
+  deduplication and counterparty aliases, preserving historical matches and
+  keeping full counterparty identifiers private. Verify reconnects and overlapping
+  reads against migrated data with the key absent. Remove the key and its
+  lookup, generation and grants from application code, launchers, deployment
+  workflows, test fixtures, setup instructions and Environment secret stores
+  once the migration is verified.
+
+  Production starts with direct provider account matching. The Banking API
+  uses one persistent application secret, `BANKING_CLAIM_KEY`, alongside the
+  provider credential. Older local installations retain compatibility with
+  previously issued transaction evidence and adopt account identifiers on
+  reconnect without changing the Finance reference.

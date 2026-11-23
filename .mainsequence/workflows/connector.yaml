@@ -13,8 +13,6 @@ resources:
       secrets:
         - name: DYSTRA_API_KEY
           policy: value_reader
-        - name: BANKING_ACCOUNT_KEY
-          policy: value_reader
         - name: BANKING_CLAIM_KEY
           policy: value_reader
     spec:

@@ -77,7 +77,12 @@ class Config:
     local_origin: str | None
     peer_token: str | None = field(repr=False)
     seal_key: bytes = field(repr=False)
-    account_key: bytes = field(repr=False)
+    legacy_local_key: bytes | None = field(default=None, repr=False)
+
+    @property
+    def evidence_key(self):
+        # Preserve existing local transaction and counterparty matches across upgrades.
+        return self.legacy_local_key or hmac.digest(self.seal_key, b"banking-evidence-v1", "sha256")
 
     @classmethod
     def load(cls, *, local):
@@ -130,7 +135,7 @@ class Config:
             loopback_origin(os.environ["ERP_BANKING_ERP_LOCAL_ORIGIN"]) if local else None,
             token,
             key("BANKING_CLAIM_KEY"),
-            key("BANKING_ACCOUNT_KEY"),
+            key("BANKING_ACCOUNT_KEY") if local and os.environ.get("BANKING_ACCOUNT_KEY") else None,
         )
         if local:
             require_local(config.source)
@@ -140,7 +145,7 @@ class Config:
         normalized = "".join(identifier.split()).upper()
         if not normalized.isascii() or not normalized.isalnum() or not 10 <= len(normalized) <= 80:
             raise ValueError("Invalid account identifier")
-        return hmac.digest(self.account_key, normalized.encode(), "sha256").hex()
+        return hmac.digest(self.evidence_key, normalized.encode(), "sha256").hex()
 
 
 class ERP:

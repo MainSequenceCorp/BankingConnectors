@@ -1,5 +1,7 @@
 import os
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from hmac import digest as hmac_digest
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -19,7 +21,7 @@ from src.banking_connectors.models import (
     SourceConnection,
 )
 from src.banking_connectors.providers import ProviderService
-from src.banking_connectors.runtime import BankingError
+from src.banking_connectors.runtime import BankingError, canonical
 from src.banking_connectors.service import Service, instant
 
 
@@ -118,7 +120,7 @@ class ExpiredSetupTests(TestCase):
 
         self.actor, self.company, installation = uuid4(), uuid4(), uuid4()
         config = SimpleNamespace(
-            scope=uuid4(), seal_key=bytes(32), account_key=bytes(32), erp_release=uuid4(), local_origin=None,
+            scope=uuid4(), seal_key=bytes(32), legacy_local_key=None, erp_release=uuid4(), local_origin=None,
         )
         erp = Mock()
         erp.admit.return_value = (installation, 2)
@@ -218,6 +220,41 @@ class ExpiredSetupTests(TestCase):
         self.assertEqual(instant(grant["expires_at"]), self.consent_expires_at)
         self.assertIsNone(self.service.pending(self.actor, self.company))
         self.assertEqual(len(self.rows(select(ProviderAuthorizationAttempt.__table__), 2)), 1)
+
+    def test_reconnect_matches_provider_identity_across_consent_references(self):
+        first = self.service.approve(self.actor, self.attempt_uid, self.account.reference)
+        template = self.one(select(ProviderAuthorizationAttempt.__table__))
+        for stable_key, same_source in ((self.account.stable_key, True), ("different-account", False)):
+            self.attempt_uid = uuid4()
+            self.reference = str(uuid4())
+            self.account = replace(self.account, reference=str(uuid4()), stable_key=stable_key)
+            self.consent = replace(self.consent, reference=self.reference)
+            self.write([insert(ProviderAuthorizationAttempt).values({
+                **template, "uid": self.attempt_uid, "request_uid": uuid4(), "selected": None,
+                "provider_reference": self.reference, "state": "pending",
+            })])
+            linked = self.service.approve(self.actor, self.attempt_uid, self.account.reference)
+            self.assertEqual(linked["uid"] == first["uid"], same_source)
+
+    def test_upgrade_reuses_legacy_finance_reference(self):
+        config = self.service.config
+        config.legacy_local_key = b"A" * 32
+        installation = self.credential["installation_uid"]
+        parts = ["live", str(installation), self.consent.bank, self.account.currency, self.account.stable_key]
+        fingerprint = hmac_digest(config.legacy_local_key, canonical(parts), "sha256").hex()
+        source_uid = uuid4()
+        self.write([insert(SourceAccount).values(
+            uid=source_uid, environment_uid=config.scope, company_uid=self.company,
+            installation_uid=installation, adapter_key=self.service.factory.adapter_key,
+            currency_code=self.account.currency, fingerprint=fingerprint, masked_label="Bank account",
+        )])
+        self.service.approve(self.actor, self.attempt_uid, self.account.reference)
+        config.legacy_local_key = None
+        self.service.approve(self.actor, self.attempt_uid, self.account.reference)
+        [source] = self.rows(select(SourceAccount.__table__), 2)
+        self.assertEqual(source["uid"], source_uid)
+        self.assertEqual(source["fingerprint"], fingerprint)
+        self.assertEqual(source["provider_account_key"], self.account.stable_key)
 
     def test_expired_setup_requires_active_unexpired_provider_consent(self):
         for state, deadline in (

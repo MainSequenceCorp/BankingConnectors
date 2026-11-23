@@ -1,3 +1,4 @@
+import base64
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +18,7 @@ from src.banking_connectors.providers import (
     ProviderService,
     configured_providers,
 )
-from src.banking_connectors.runtime import BankingError
+from src.banking_connectors.runtime import BankingError, Config
 from src.banking_connectors.service import Service
 
 LIVE_KEY = "sk_" + "A" * 32
@@ -44,7 +45,7 @@ class ProviderConfigurationTests(TestCase):
         return self.service_for(configuration)
 
     def service_for(self, configuration):
-        config = SimpleNamespace(scope=uuid4(), seal_key=bytes(32), account_key=bytes(32))
+        config = SimpleNamespace(scope=uuid4(), seal_key=bytes(32), legacy_local_key=None)
         return ProviderService(
             Service(config, Mock(), Mock()), "distyra", configuration.factory,
             configuration=configuration, local=True,
@@ -138,6 +139,25 @@ class ProviderConfigurationTests(TestCase):
             resolve.assert_called_once_with("DYSTRA_API_KEY")
             read.assert_called_once_with(secret_uid, "DYSTRA_API_KEY")
 
+    def test_hosted_banking_requires_only_the_claim_secret(self):
+        settings = {
+            name: str(uuid4()) for name in (
+                "MAINSEQUENCE_ORGANIZATION_ENVIRONMENT_UID", "ERP_BANKING_ERP_RELEASE_UID",
+                "ERP_BANKING_ERP_WORKLOAD_UID", "BANKING_METATABLES_SOURCE_UID",
+            )
+        }
+        encoded = base64.urlsafe_b64encode(bytes(range(32))).decode()
+        with (
+            patch.dict(os.environ, settings),
+            patch("src.banking_connectors.runtime.platform_secret_uid", return_value="claim") as lookup,
+            patch("src.banking_connectors.runtime.read_platform_secret", return_value=encoded) as read,
+        ):
+            config = Config.load(local=False)
+        lookup.assert_called_once_with("BANKING_CLAIM_KEY")
+        read.assert_called_once_with("claim", "BANKING_CLAIM_KEY")
+        self.assertIsNone(config.legacy_local_key)
+        self.assertNotEqual(config.evidence_key, config.seal_key)
+
     def test_same_bank_identity_has_separate_live_and_sandbox_source_accounts(self):
         installation, company, actor, attempt_uid = (uuid4() for _ in range(4))
         attempt = {"selected": None, "bank": "bank-fixture", "state": "pending"}
@@ -155,11 +175,10 @@ class ProviderConfigurationTests(TestCase):
                     service.approve(actor, attempt_uid, account.reference)
             inserted_account = service.store.write.call_args.args[0][0].compile().params
             fingerprints[mode] = inserted_account["fingerprint"]
-            if mode == "sandbox":
-                self.assertEqual(
-                    fingerprints[mode],
-                    service.hash_value([str(installation), attempt["bank"], account.currency, account.stable_key]),
-                )
+            self.assertEqual(inserted_account["provider_account_key"], account.stable_key)
+            self.assertEqual(inserted_account["provider_mode"], mode)
+            self.assertEqual(inserted_account["provider"], "distyra")
+            self.assertEqual(inserted_account["provider_bank"], attempt["bank"])
         self.assertNotEqual(fingerprints["sandbox"], fingerprints["live"])
 
     def test_live_mode_blocks_sandbox_access_but_owner_can_disconnect(self):

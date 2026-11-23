@@ -32,7 +32,7 @@ Configure the following variables in the local process environment.
 | `ERP_BANKING_ERP_RELEASE_UID`, `ERP_BANKING_ERP_WORKLOAD_UID` | Identity for the Finance claim destination. Use fixture IDs for an isolated run. |
 | `ERP_BANKING_ERP_LOCAL_ORIGIN` | Loopback origin of the ERP API. |
 | `ERP_BANKING_LOCAL_TOKEN` | Random peer token of at least 32 characters, supplied to the ERP API target for this release. |
-| `BANKING_CLAIM_KEY`, `BANKING_ACCOUNT_KEY` | Two independent, persistent base64url-encoded 32-byte keys for this local scope. |
+| `BANKING_CLAIM_KEY` | Persistent base64url-encoded 32-byte secret for Banking. |
 
 Apply the connector schema and start the API from the repository root.
 
@@ -51,7 +51,7 @@ up to 100 expired imports. The command retains the import identity and digest.
 
 ## ERP deployment registration
 
-The hosted Banking API resolves the active MetaTables DataSource and the ERP release in its Environment. The workflow grants Banking access to three Environment secrets. `DYSTRA_API_KEY` is the provider credential. `BANKING_ACCOUNT_KEY` and `BANKING_CLAIM_KEY` each contain a separate persistent base64url-encoded 32-byte key. Preserve both keys across deployments so existing account identities and protected records remain usable. The scheduled Job calls the Banking API with its workload identity.
+The hosted Banking API resolves the active MetaTables DataSource and the ERP release in its Environment. The API reads the provider credential `DYSTRA_API_KEY` and one Banking-owned secret, `BANKING_CLAIM_KEY`. Preserve the claim key across deployments to keep existing consents and private transaction evidence usable. Accounts match on the identifier supplied by the provider, within the installation, provider, mode, bank and currency. Older local installations reuse their existing matching key when upgrading historical records. The scheduled Job calls the Banking API with its workload identity.
 
 The local `jobs/register_connector.py` publishes the verified Banking configuration site after this repository's API and site deploy. Existing keys, releases and migration providers belong to this repository. The [connector authoring guide](https://github.com/MainSequenceCorp/ERPConnectorBase/blob/main/docs/build-a-connector.md) documents the shared registration protocol and package build. See [provider setup](docs/setup.md) for account configuration.
 

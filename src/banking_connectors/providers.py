@@ -567,40 +567,50 @@ class ProviderService:
             raise BankingError(
                 422, "unapproved_account", "Select an authorized bank account"
             )
-        if row["selected"]:
-            source = self.base.source(row["selected"]["source_uid"])
-            if uuid(source["company_uid"]) != company_uid:
-                raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
-            return self.base.public_account(source)
         installation = uuid(credential["installation_uid"])
-        identity = [str(installation), row["bank"], account.currency, account.stable_key]
-        if credential["mode"] == "live":
-            identity.insert(0, "live")
-        fingerprint = self.hash_value(identity)
-        source = self.store.one(
-            select(SourceAccount.__table__).where(
-                SourceAccount.installation_uid == installation,
-                SourceAccount.adapter_key == self.factory.adapter_key,
-                SourceAccount.fingerprint == fingerprint,
-            )
+        identity = dict(provider=self.provider, provider_mode=credential["mode"],
+                        provider_bank=row["bank"], provider_account_key=account.stable_key)
+        scope = select(SourceAccount.__table__).where(
+            SourceAccount.environment_uid == self.config.scope, SourceAccount.installation_uid == installation,
+            SourceAccount.currency_code == account.currency,
         )
+        source = self.store.one(scope.filter_by(**identity))
         steps = []
+        if source is None:
+            legacy = scope.where(SourceAccount.adapter_key == self.factory.adapter_key,
+                                 SourceAccount.provider_account_key.is_(None))
+            if self.config.legacy_local_key:
+                parts = [str(installation), row["bank"], account.currency, account.stable_key]
+                if credential["mode"] == "live":
+                    parts.insert(0, "live")
+                old_id = hmac_digest(self.config.legacy_local_key, canonical(parts), "sha256").hex()
+                source = self.store.one(legacy.where(SourceAccount.fingerprint == old_id))
+            elif self.store.one(legacy):
+                raise BankingError(409, "legacy_account_identity", "An existing bank account could not be matched. Contact your ERP administrator before reconnecting.")
+            if source:
+                steps.append(guarded(
+                    update(SourceAccount).where(SourceAccount.uid == uuid(source["uid"]),
+                                                SourceAccount.provider_account_key.is_(None))
+                    .values(**identity).returning(SourceAccount.uid), "source_account",
+                ))
+        if source and uuid(source["company_uid"]) != company_uid:
+            raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
+        if row["selected"]:
+            if not source or uuid(row["selected"]["source_uid"]) != uuid(source["uid"]):
+                raise BankingError(409, "source_changed", "The bank account has changed. Start a new bank connection.")
+            if steps:
+                self.base.transact(steps)
+            return self.base.public_account(source)
         if not source:
             suffix = (account.masked_identifier or "")[-4:]
             label = f"Bank account •••• {suffix}" if len(suffix) == 4 and suffix.isalnum() else "Bank account"
+            uid = uuid4()
             source = dict(
-                uid=uuid4(),
-                environment_uid=self.config.scope,
-                installation_uid=installation,
-                company_uid=company_uid,
-                adapter_key=self.factory.adapter_key,
-                fingerprint=fingerprint,
-                masked_label=label,
-                currency_code=account.currency,
+                uid=uid, environment_uid=self.config.scope, installation_uid=installation,
+                company_uid=company_uid, adapter_key=self.factory.adapter_key, currency_code=account.currency,
+                fingerprint=uid.hex.zfill(64), masked_label=label, **identity,
             )
             steps.append(insert(SourceAccount).values(**source))
-        elif uuid(source["company_uid"]) != company_uid:
-            raise BankingError(409, "company_scope", "This bank account belongs to another operating company")
         selected = dict(
             source_uid=str(source["uid"]),
             account_reference=account.reference,
@@ -727,7 +737,7 @@ class ProviderService:
         return result
 
     def hash_value(self, value):
-        return hmac_digest(self.config.account_key, canonical(value), "sha256").hex()
+        return hmac_digest(self.config.evidence_key, canonical(value), "sha256").hex()
 
     def sync(self, actor, connection_uid, command):
         connection, source, grant, attempt, credential = self.active(actor, connection_uid)

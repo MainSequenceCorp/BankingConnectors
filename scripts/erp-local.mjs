@@ -18,11 +18,12 @@ export function createCredentials() {
     ERP_BANKING_ERP_WORKLOAD_UID: randomUUID(),
     ERP_BANKING_LOCAL_TOKEN: key(),
     BANKING_CLAIM_KEY: key(),
-    BANKING_ACCOUNT_KEY: key(),
+    // The ERP launcher restores existing credentials by name. Older installs can adopt their saved accounts.
+    BANKING_ACCOUNT_KEY: "",
   };
 }
 
 export function environment({ credentials, apiOrigin, dataSourceUid }) {
   const { BANKING_CLAIM_KEY, BANKING_ACCOUNT_KEY, ...shared } = credentials;
-  return { api: shared, connector: { ...credentials, BANKING_METATABLES_SOURCE_UID: dataSourceUid, ERP_BANKING_ERP_LOCAL_ORIGIN: apiOrigin } };
+  return { api: shared, connector: { ...shared, BANKING_CLAIM_KEY, ...(BANKING_ACCOUNT_KEY && { BANKING_ACCOUNT_KEY }), BANKING_METATABLES_SOURCE_UID: dataSourceUid, ERP_BANKING_ERP_LOCAL_ORIGIN: apiOrigin } };
 }
