@@ -51,6 +51,11 @@ up to 100 expired imports. The command retains the import identity and digest.
 
 ## ERP deployment registration
 
+The ERP API verifies the registration JobRun, workflow and active site with its
+own workload identity. In the Production Environment, give that identity the
+reader policy on this connector branch before the first registration. The policy
+also permits reading branch files and logs and calling its releases.
+
 The hosted Banking API resolves the active MetaTables DataSource and the ERP release in its Environment. The API reads the provider credential `DYSTRA_API_KEY` and one Banking-owned secret, `BANKING_CLAIM_KEY`. Preserve the claim key across deployments to keep existing consents and private transaction evidence usable. Accounts match on the identifier supplied by the provider, within the installation, provider, mode, bank and currency. Older local installations reuse their existing matching key when upgrading historical records. The scheduled Job calls the Banking API with its workload identity. The Job workload needs `viewer` on its own Job to verify its run record. Cron supplies `--sync` to process due accounts. The deployment runs the same Job without arguments to verify access to the API and storage, without requesting bank data.
 
 Every push to `main` starts the Production deployment. Push from a personal GitHub account linked to Main Sequence. The platform uses that identity to authorize the API’s declared access to the ERP and MetaTables branches and its two secrets. Verify that the workflow for the pushed commit completes ERP registration and the sync check.
