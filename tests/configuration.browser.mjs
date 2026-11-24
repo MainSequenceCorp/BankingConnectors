@@ -11,10 +11,10 @@ import { assertCommandCenterPageLayout, COMMAND_CENTER_LAYOUT_VIEWPORTS } from "
 import { mainSequenceTheme, quartzLightTheme } from "@dev-mainsequence/command-center-sdk/theme";
 import { createServer } from "vite";
 
-export const heading = "Bank connections";
+export const ready = frame => frame.getByRole("region", { name: "Accounts", exact: true });
 
 export async function exercise(frame) {
-  await selectBankTab(frame, "Add bank");
+  await openAddBank(frame);
   await frame.getByRole("button", { name: "Operating company", exact: true }).click();
   await frame.getByRole("option").and(frame.locator("button:enabled")).first().click();
   await frame.getByRole("button", { name: "Find business banks", exact: true }).click();
@@ -214,7 +214,8 @@ async function openConfiguration(browser, hostOrigin, siteOrigin, online, viewpo
   await page.goto(`${hostOrigin}/banking-fixture${mobile ? "?theme=light" : ""}`);
   const frame = page.frameLocator("iframe");
   try {
-    await frame.getByRole("heading", { name: heading, exact: true }).waitFor();
+    await ready(frame).waitFor();
+    assert.equal(await frame.getByRole("heading", { name: "Bank connections", exact: true }).count(), 0);
   } catch (error) {
     const body = await frame.locator("body").innerText({ timeout: 1000 }).catch(() => "Frame unavailable");
     throw new Error([body, ...pageErrors].join("\n"), { cause: error });
@@ -231,9 +232,9 @@ async function pick(frame, field, option) {
   await frame.getByRole("option", { name: option, exact: true }).click();
 }
 
-async function selectBankTab(frame, name) {
-  await frame.getByRole("tab", { name, exact: true }).click();
-  const panel = frame.getByRole("tabpanel", { name, exact: true });
+async function openAddBank(frame) {
+  await frame.getByRole("button", { name: "Add bank", exact: true }).click();
+  const panel = frame.getByRole("region", { name: "Add bank", exact: true });
   await panel.waitFor();
   return panel;
 }
@@ -303,20 +304,27 @@ async function verifySelectionScreen(frame, count) {
 }
 
 async function verifySyncClosed(frame, bookingRequests) {
-  const sync = frame.getByRole("button", { name: "Sync transactions", exact: true }).first();
-  await sync.waitFor();
-  assert.equal(await sync.getAttribute("aria-expanded"), "false");
+  await frame.getByRole("tab", { name: "Overview", selected: true }).waitFor();
   assert.equal(await frame.getByLabel("Bookings from", { exact: true }).count(), 0);
   assert.deepEqual(bookingRequests, []);
 }
 
-async function verifyBookingPreview({ frame, bookingRequests }, toggle = frame.getByRole("button", { name: "Sync transactions", exact: true })) {
+async function verifyBookingPreview({ page, frame, bookingRequests }) {
+  await frame.getByRole("tab", { name: "Transactions", exact: true }).click();
+  const toggle = frame.getByRole("button", { name: "Sync transactions", exact: true });
+  await page.clock.setFixedTime(new Date("2026-12-01T02:00:00Z"));
   await toggle.click();
-  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+  await frame.getByRole("button", { name: "Close date selection", expanded: true }).waitFor();
   assert.deepEqual(bookingRequests, []);
-  await frame.getByLabel("Bookings from", { exact: true }).fill(booking.booking_date);
-  await frame.getByLabel("Bookings through", { exact: true }).fill(booking.value_date);
-  await frame.getByRole("button", { name: "Sync and preview", exact: true }).click();
+  const from = frame.getByLabel("Bookings from", { exact: true });
+  const through = frame.getByLabel("Bookings through", { exact: true });
+  const syncButton = frame.getByRole("button", { name: "Sync and preview", exact: true });
+  assert.equal(await from.inputValue(), "2026-11-29");
+  assert.equal(await through.inputValue(), "2026-11-29");
+  assert.equal(await syncButton.isEnabled(), true);
+  await from.fill(booking.booking_date);
+  await through.fill(booking.value_date);
+  await syncButton.click();
   const preview = frame.getByRole("region", { name: "Transactions ready for review", exact: true });
   for (const detail of [booking.counterparty_name, booking.booking_date, booking.value_date, booking.remittance_text,
     booking.structured_reference, booking.end_to_end_reference, "The bank did not provide a stable transaction reference."]) {
@@ -348,17 +356,11 @@ async function verifyBookingPreview({ frame, bookingRequests }, toggle = frame.g
 async function verifyOnline(session) {
   const { page, frame, bankRequests, requests, coverageRequests, linkRequests, statusChecks,
     releaseAuthorization, authorizeAtBank } = session;
-  const connections = frame.getByRole("tab", { name: "Connections", exact: true, selected: true });
-  const addBank = frame.getByRole("tab", { name: "Add bank", exact: true });
-  const connectionsPanel = frame.getByRole("tabpanel", { name: "Connections", exact: true });
+  const connectionsPanel = ready(frame);
   await connectionsPanel.getByText("No bank connections yet", { exact: true }).waitFor();
-  await connections.press("ArrowRight");
-  assert.ok(await addBank.evaluate(tab => tab === document.activeElement));
-  assert.equal(await addBank.getAttribute("aria-selected"), "false");
-  await addBank.press("Enter");
-  const addBankPanel = frame.getByRole("tabpanel", { name: "Add bank", exact: true });
+  const addBankPanel = await openAddBank(frame);
   await addBankPanel.getByRole("heading", { name: "Find your bank", exact: true }).waitFor();
-  await selectBankTab(frame, "Connections");
+  await frame.getByRole("button", { name: "Back to accounts", exact: true }).click();
   assert.equal(await frame.getByRole("button", { name: "Operating company", exact: true }).count(), 0);
   await connectionsPanel.getByRole("button", { name: "Add bank", exact: true }).click();
   await addBankPanel.waitFor();
@@ -385,8 +387,8 @@ async function verifyOnline(session) {
   await frame.getByRole("option", { name: "Raiffeisen Bank", exact: true }).waitFor();
   assert.equal(await frame.getByRole("option", { name: "Erste Bank", exact: true }).count(), 0);
   await search.press("Enter");
-  await selectBankTab(frame, "Connections");
-  await selectBankTab(frame, "Add bank");
+  await frame.getByRole("button", { name: "Back to accounts", exact: true }).click();
+  await openAddBank(frame);
   assert.equal(await connect.isEnabled(), true);
   assert.match(await bank.innerText(), /Raiffeisen Bank/);
   await frame.getByText("Read-only", { exact: true }).waitFor();
@@ -426,7 +428,7 @@ async function verifyOnline(session) {
   await verifySelectionScreen(frame, 1);
   assert.equal(linkRequests.length, 1);
   await select.click();
-  await frame.getByRole("tab", { name: "Connections", exact: true, selected: true }).waitFor();
+  await frame.getByRole("tab", { name: "Overview", exact: true, selected: true }).waitFor();
   await frame.getByText("Account connected.", { exact: true }).waitFor();
   await connectionsPanel.getByText(approvedSource.masked_label, { exact: true }).waitFor();
   await connectionsPanel.getByText("Connected in test mode", { exact: true }).waitFor();
@@ -446,49 +448,48 @@ async function verifyOnline(session) {
   await connectionsPanel.getByText(approvedSource.masked_label, { exact: true }).waitFor();
   await verifySyncClosed(frame, session.bookingRequests);
   await verifyBookingPreview(session);
-  await frame.getByRole("button", { name: "Sync transactions", exact: true }).click();
-  assert.equal(await frame.getByRole("heading", { name: "Transactions ready for review" }).count(), 0);
+  await frame.getByRole("tab", { name: "Overview", exact: true }).click();
+  assert.equal(await frame.getByRole("region", { name: "Transactions ready for review" }).count(), 0);
   assert.equal(await frame.getByLabel("Bookings from", { exact: true }).count(), 0);
 }
 
 async function verifyAccountScopedSync(session) {
   const { page, frame, bookingRequests } = session;
   await verifySyncClosed(frame, bookingRequests);
-  const list = frame.getByRole("region", { name: "Bank accounts", exact: true });
-  const rows = list.locator("[data-cc-data-table-row]");
-  assert.equal(await rows.count(), 2);
-  assert.equal(await list.locator("[data-cc-application-card]").count(), 0);
-  const surface = await list.locator(".cc-resource-list-page__card").evaluate(element => {
-    const style = getComputedStyle(element);
-    return [style.borderTopWidth, style.borderRadius, style.backgroundColor];
-  });
-  assert.deepEqual(surface, ["0px", "0px", "rgba(0, 0, 0, 0)"]);
-  await rows.first().locator('time[datetime="2026-11-01T09:15:00Z"]').waitFor();
-  await rows.first().locator('time[datetime="2026-11-04T19:00:00Z"]').waitFor();
-  await rows.nth(1).locator('time[datetime="2026-11-03T18:30:00Z"]').waitFor();
-  await rows.nth(1).getByText("No sync yet", { exact: true }).waitFor();
-  await list.getByRole("columnheader", { name: "Sync configuration", exact: true }).waitFor();
+  const list = ready(frame);
+  assert.equal(await list.getByRole("columnheader").count(), 0);
+  const open = label => list.getByRole("button").filter({ hasText: label }).click();
   for (const reload of [false, true]) {
     if (reload) await page.reload();
-    await rows.first().getByText("Daily at 00:00", { exact: true }).waitFor();
-    await rows.first().getByText("UTC · Since the previous scheduled time", { exact: true }).waitFor();
-    const next = rows.first().locator('time[datetime="2026-11-24T00:00:00Z"]');
-    assert.match(await next.innerText(), /12:00\s*AM|00:00/i);
-    await rows.nth(1).getByText("Manual only", { exact: true }).waitFor();
-    await rows.nth(1).getByText("Choose dates at each sync", { exact: true }).waitFor();
-    await rows.nth(1).getByText("Not scheduled", { exact: true }).waitFor();
+    await open(otherAccount.masked_label);
+    await frame.locator('time[datetime="2026-11-01T09:15:00Z"]').waitFor();
+    const overview = frame.getByRole("tab", { name: "Overview" });
+    await overview.press("ArrowRight");
+    assert.equal(await overview.getAttribute("aria-selected"), "true");
+    await frame.getByRole("tab", { name: "Schedule", exact: true }).press("Enter");
+    await frame.getByRole("button", { name: "Automatic sync", exact: true }).getByText("Daily at 00:00 UTC").waitFor();
+    assert.match(await frame.locator('time[datetime="2026-11-24T00:00:00Z"]').innerText(), /12:00\s*AM|00:00/i);
+    await frame.getByRole("tab", {name:"Sync history"}).click();
+    await frame.locator('time[datetime="2026-11-04T19:00:00Z"]').waitFor();
+    await open(authorizedAccount.masked_label);
+    await frame.locator('time[datetime="2026-11-03T18:30:00Z"]').waitFor();
+    await frame.getByRole("tab", {name:"Sync history"}).click();
+    await frame.getByText("No sync yet", {exact:true}).waitFor();
+    await frame.getByRole("tab", {name:"Schedule",exact:true}).click();
+    await frame.getByText("Not scheduled", {exact:true}).waitFor();
     assert.deepEqual(bookingRequests, []);
   }
-  const toggles = frame.getByRole("button", { name: "Sync transactions", exact: true });
-  assert.equal(await toggles.count(), 2);
-  await toggles.first().click();
-  await frame.getByLabel("Bookings from", { exact: true }).fill(booking.booking_date);
-  await verifyBookingPreview(session, toggles.nth(1));
-  assert.equal(await toggles.first().getAttribute("aria-expanded"), "false");
+  await open(otherAccount.masked_label);
+  await frame.getByRole("tab", {name:"Transactions",exact:true}).click();
+  await frame.getByRole("button", {name:"Sync transactions",exact:true}).click();
+  await frame.getByLabel("Bookings from", {exact:true}).fill(booking.booking_date);
+  await open(authorizedAccount.masked_label);
+  await verifyBookingPreview(session);
+
 }
 
 async function verifyBlockedPopup({ page, frame, requests, cancellationRequests, resumeRequests }) {
-  await selectBankTab(frame, "Add bank");
+  await openAddBank(frame);
   await pick(frame, "Operating company", "Northstar Austria");
   await frame.getByRole("button", { name: "Find business banks", exact: true }).click();
   await pick(frame, "Business bank", "Raiffeisen Bank");
@@ -503,7 +504,7 @@ async function verifyBlockedPopup({ page, frame, requests, cancellationRequests,
   assert.equal(requests.length, 1);
 
   await page.reload();
-  await selectBankTab(frame, "Add bank");
+  await openAddBank(frame);
   await pick(frame, "Operating company", "Northstar Austria");
   const bankTab = await openBankTab(page, connect);
   assert.equal(requests.length, 1);
@@ -517,7 +518,7 @@ async function verifyBlockedPopup({ page, frame, requests, cancellationRequests,
 }
 
 async function verifyRecoveredApproval({ page, frame, requests, resumeRequests, cancellationRequests, linkRequests, statusChecks }) {
-  const panel = await selectBankTab(frame, "Add bank");
+  const panel = await openAddBank(frame);
   await pick(frame, "Operating company", "Northstar Austria");
   await verifySelectionScreen(frame, 2);
   assert.equal(await panel.getByRole("button", { name: "Connect", exact: true }).count(), 0);
@@ -526,21 +527,21 @@ async function verifyRecoveredApproval({ page, frame, requests, resumeRequests, 
   assert.deepEqual([requests, resumeRequests, cancellationRequests, linkRequests, statusChecks], [[], [], [], [], []]);
 
   await selectAccountButton(frame, otherAccount.masked_label).press("Enter");
-  await frame.getByRole("tab", { name: "Connections", selected: true }).waitFor();
-  await frame.getByText("Bank account " + otherAccount.masked_label, { exact: true }).waitFor();
+  await frame.getByRole("tab", { name: "Overview", selected: true }).waitFor();
+  await frame.getByRole("heading", { name: "Bank account " + otherAccount.masked_label, exact: true }).waitFor();
   assert.equal(linkRequests.length, 1);
   assert.equal(linkRequests[0].account_key, otherAccount.key);
   assert.equal(linkRequests[0].bank_account_uid, null);
 }
 
 async function verifyStagedApproval({ frame, requests, resumeRequests, linkRequests }) {
-  await selectBankTab(frame, "Add bank");
+  await openAddBank(frame);
   await pick(frame, "Operating company", "Northstar Austria");
   await verifySelectionScreen(frame, 1);
   assert.deepEqual(linkRequests, []);
   await selectAccountButton(frame, approvedSource.masked_label).click();
-  await frame.getByRole("tab", { name: "Connections", exact: true, selected: true }).waitFor();
-  await frame.getByText(approvedSource.masked_label, { exact: true }).waitFor();
+  await frame.getByRole("tab", { name: "Overview", exact: true, selected: true }).waitFor();
+  await frame.getByRole("heading", { name: approvedSource.masked_label, exact: true }).waitFor();
   assert.deepEqual([requests, resumeRequests], [[], []]);
   assert.equal(linkRequests.length, 1);
   const [{ request_uid: requestUid, ...selection }] = linkRequests;
@@ -549,16 +550,20 @@ async function verifyStagedApproval({ frame, requests, resumeRequests, linkReque
 }
 
 async function verifyUnavailable({ frame, bankRequests, requests, coverageRequests }) {
-  const connections = frame.getByRole("tabpanel", { name: "Connections", exact: true });
+  const connections = ready(frame);
   await connections.getByText(legacyAccount.masked_label, { exact: true }).waitFor();
-  await connections.getByText("Configuration unavailable", { exact: true }).waitFor();
-  await connections.getByRole("button", { name: "Disconnect bank account", exact: true }).waitFor();
-  const addBank = await selectBankTab(frame, "Add bank");
+  await connections.getByText(legacyAccount.masked_label, {exact:true}).click();
+  await frame.getByRole("tab", {name:"Schedule",exact:true}).click();
+  await frame.getByText("Configuration unavailable", {exact:true}).waitFor();
+  await frame.getByRole("tab", {name:"Overview",exact:true}).click();
+  await frame.getByRole("button", { name: "Disconnect account", exact: true }).waitFor();
+  await frame.getByRole("button", {name:"Back to accounts",exact:true}).click();
+  const addBank = await openAddBank(frame);
   await addBank.getByText("Online bank connections are unavailable in this environment.", { exact: true }).waitFor();
   await verifyProviderDetailsAreHidden(frame);
   assert.equal(await frame.getByRole("button", { name: "Find business banks", exact: true }).count(), 0);
   assert.equal(await frame.getByRole("button", { name: "Connect", exact: true }).count(), 0);
-  assert.equal(await frame.getByRole("button", { name: "Disconnect bank account", exact: true }).count(), 0);
+  assert.equal(await frame.getByRole("button", { name: "Disconnect account", exact: true }).count(), 0);
   assert.deepEqual(coverageRequests, []);
   assert.deepEqual(bankRequests, []);
   assert.deepEqual(requests, []);
@@ -566,9 +571,9 @@ async function verifyUnavailable({ frame, bankRequests, requests, coverageReques
 }
 
 async function verifyExistingConnectionWithoutSetupAccess({ frame, bankRequests, requests }) {
-  const connections = frame.getByRole("tabpanel", { name: "Connections", exact: true });
+  const connections = ready(frame);
   await connections.getByText(legacyAccount.masked_label, { exact: true }).waitFor();
-  await connections.getByRole("button", { name: "Disconnect bank account", exact: true }).waitFor();
+  await frame.getByRole("button", { name: "Disconnect account", exact: true }).waitFor();
   assert.equal(await frame.getByRole("tab", { name: "Add bank", exact: true }).count(), 0);
   assert.equal(await frame.getByRole("button", { name: "Add bank", exact: true }).count(), 0);
   assert.deepEqual(bankRequests, []);
@@ -576,13 +581,13 @@ async function verifyExistingConnectionWithoutSetupAccess({ frame, bankRequests,
 }
 
 async function verifyMobileSetup({ page, frame, authorizeAtBank, linkRequests, bookingRequests }) {
-  const connections = frame.getByRole("tabpanel", { name: "Connections", exact: true });
+  const connections = ready(frame);
   const addBank = connections.getByRole("button", { name: "Add bank", exact: true });
   await addBank.waitFor();
   await verifyButtonSize(addBank, "coarse");
   await verifyLayout({ page }, "coarse");
   await addBank.tap();
-  await frame.getByRole("tabpanel", { name: "Add bank", exact: true }).waitFor();
+  await frame.getByRole("region", { name: "Add bank", exact: true }).waitFor();
   await pick(frame, "Operating company", "Northstar Austria");
   await frame.getByRole("button", { name: "Bank country", exact: true }).waitFor();
   const help = frame.getByRole("button", { name: "Help for Bank country", exact: true });
@@ -611,14 +616,14 @@ async function verifyMobileSetup({ page, frame, authorizeAtBank, linkRequests, b
   await verifyLayout({ page }, "coarse");
   assert.deepEqual(linkRequests, []);
   await select.tap();
-  await frame.getByRole("tab", { name: "Connections", exact: true, selected: true }).waitFor();
+  await frame.getByRole("tab", { name: "Overview", exact: true, selected: true }).waitFor();
   await verifySyncClosed(frame, bookingRequests);
-  const linkedRow = connections.locator('[data-cc-presentation="stacked"] [data-cc-data-table-row]');
-  await linkedRow.getByText("Linked on", { exact: true }).waitFor();
-  await linkedRow.getByText("Sync configuration", { exact: true }).waitFor();
-  await linkedRow.getByText("Manual only", { exact: true }).waitFor();
-  await linkedRow.getByText("Last sync", { exact: true }).waitFor();
-  await linkedRow.getByText("Next sync", { exact: true }).waitFor();
+  await frame.getByText("Linked on", {exact:true}).waitFor();
+  await frame.getByRole("tab", {name:"Schedule",exact:true}).click();
+  await frame.getByText("Not scheduled", {exact:true}).waitFor();
+  await frame.getByRole("button", {name:"Back to accounts"}).tap();
+  await connections.getByText(approvedSource.masked_label, {exact:true}).tap();
+  await frame.getByRole("tab", {name:"Overview",selected:true}).waitFor();
   await verifyLayout({ page }, "coarse");
   assert.equal(linkRequests.length, 1);
   const [{ request_uid: requestUid, ...selection }] = linkRequests;
@@ -666,10 +671,10 @@ async function main() {
       initialConnections: [{ ...connection, sync_configuration: { mode: "scheduled", status: "paused",
         cadence: { kind: "weekly", local_time: "00:00" }, time_zone: "UTC", next_run_at: null } }],
     });
-    const weeklyRow = weeklySession.frame.locator('[data-cc-presentation="stacked"] [data-cc-data-table-row]');
-    await weeklyRow.getByText("Mondays at 00:00", { exact: true }).waitFor();
-    await weeklyRow.getByText("UTC · Since the previous scheduled time", { exact: true }).waitFor();
-    await weeklyRow.getByText("Paused", { exact: true }).waitFor();
+    await ready(weeklySession.frame).getByRole("button", {name:/Bank account/}).click();
+    await weeklySession.frame.getByRole("tab", {name:"Schedule",exact:true}).click();
+    await weeklySession.frame.getByText("Mondays at 00:00 UTC", {exact:true}).waitFor();
+    await weeklySession.frame.getByText("Paused", {exact:true}).waitFor();
     assert.deepEqual(weeklySession.bookingRequests, []);
     await verifyRecoveredApproval(await openConfiguration(
       browser, hostOrigin, siteOrigin, true, { width: 1280, height: 900 }, { recoverApproval: true },

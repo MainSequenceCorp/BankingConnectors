@@ -16,13 +16,13 @@ Each logical period includes its start and excludes its end. A Tuesday run that 
 
 ## Where to set automatic sync
 
-Open **Settings → Connectors → Banking → Configure → Connections**. Each manageable connected account has an **Automatic sync** action beside **Sync configuration** in the SDK list. The editor identifies the account by its masked label and shows its current choice on desktop and phone. Linking ends at Connections with automatic sync off.
+Open **Settings → Connectors → Banking → Configure**. Select the linked account in **Accounts** and open **Schedule**. On a phone the account opens full-width with a **Back to accounts** action. The schedule belongs to the selected account. Linking opens its **Overview** with automatic sync off.
 
 1. Choose **Off**, **Daily** or **Weekly**. Banking shows the next read and its calculated period before saving.
-2. Choose **Save changes** to authorize read-only retrieval for this account. The row shows the saved frequency, UTC time, and next occurrence. **Cancel** discards edits. A failed save leaves the editor open with an explanation.
-3. Reopen **Automatic sync** to change the frequency or save **Off**. Completed read history stays available. Viewing settings and saving a future subscription make no bank transaction request.
+2. Choose **Save changes** to authorize read-only retrieval for this account. The Schedule tab shows the saved frequency, UTC time, and next occurrence. **Cancel** discards edits. A failed save leaves the editor open with an explanation.
+3. Reopen **Schedule** to change the frequency or save **Off**. Completed read history stays available. Viewing settings and saving a future subscription make no bank transaction request.
 
-**Linked on** shows when the account was linked. **Last sync** shows the most recent successful read. **Sync history** shows completed scheduled periods and their transactions available for review. **Next sync** shows the next due boundary or a deferred or paused state. The historical-link fallback is **Date unavailable**. A connected account with automatic sync off shows **Manual only** and **Not scheduled**. Sending a transaction to Finance remains an explicit user action. [Banking setup](../setup.md)
+**Linked on** shows when the account was linked. **Last sync** shows the most recent successful read. **Sync history** shows completed scheduled periods and their transactions available for review. **Next sync** shows the next due boundary or a deferred or paused state. The historical-link fallback is **Date unavailable**. A connected account with automatic sync off shows **Off** and **Not scheduled**. Sending a transaction to Finance remains an explicit user action. [Banking setup](../setup.md)
 
 ## Platform Job and local ERP
 

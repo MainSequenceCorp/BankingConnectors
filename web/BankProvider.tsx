@@ -14,6 +14,7 @@ export type BankGrant = {
   linked_at?: string | null; last_synced_at?: string | null; has_synced?: boolean;
   sync_configuration?: SyncConfiguration;
   schedule_revision?: string | null;
+  latest_run_uid?: string | null; bank_name?: string;
   last_window?: { start: string; end: string; run_uid: string } | null;
 };
 type Choice = { key: string; name: string };
@@ -380,20 +381,26 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
 }
 
 export function BankTransactionSync({
-  provider, binding, connector, grant, accountLabel, busy, actionSize, run, onPreview,
+  provider, binding, connector, grant, busy, actionSize, run, onPreview,
 }: {
   provider: Provider;
   binding: string;
   connector: ConnectorRequest;
   grant: BankGrant;
-  accountLabel: string;
   busy: boolean;
   actionSize: ButtonSize;
   run: (action: () => Promise<void>) => Promise<void>;
   onPreview: (path: string) => Promise<void>;
 }) {
-  const [dateFrom, setDateFrom] = useState("");
-  const [dateThrough, setDateThrough] = useState("");
+  const [{ dateFrom, dateThrough }, setDates] = useState(() => {
+    const date = new Date();
+    date.setDate(date.getDate() - 1);
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, "0");
+    const day = String(date.getDate()).padStart(2, "0");
+    const yesterday = [year, month, day].join("-");
+    return { dateFrom: yesterday, dateThrough: yesterday };
+  });
   const [receipt, setReceipt] = useState("");
   const syncRequest = useRef<{ window: string; uid: string } | null>(null);
   const prefix = "/banking/providers/" + encodeURIComponent(provider.key);
@@ -417,9 +424,12 @@ export function BankTransactionSync({
       footer={<Button size={actionSize} variant="primary" pending={busy} disabled={!dateFrom || !dateThrough || dateFrom > dateThrough}
         onClick={() => void run(sync)}>Sync and preview</Button>}
     >
-      <p>{accountLabel}</p>
-      <FormField label="Bookings from" help="Choose the first booking date to include."><Input type="date" value={dateFrom} onChange={event => setDateFrom(event.target.value)} /></FormField>
-      <FormField label="Bookings through" help="Choose the last booking date to include, on or after the first date."><Input type="date" value={dateThrough} onChange={event => setDateThrough(event.target.value)} /></FormField>
+      <FormField label="Bookings from" help="Choose the first booking date to include.">
+        <Input type="date" value={dateFrom} onChange={event => setDates({ dateFrom: event.target.value, dateThrough })} />
+      </FormField>
+      <FormField label="Bookings through" help="Choose the last booking date to include, on or after the first date.">
+        <Input type="date" value={dateThrough} onChange={event => setDates({ dateFrom, dateThrough: event.target.value })} />
+      </FormField>
     </ApplicationCard>
   </>;
 }

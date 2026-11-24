@@ -213,6 +213,8 @@ class ExpiredSetupTests(TestCase):
 
         self.assertEqual(opened["state"], "active")
         [listed] = self.service.base.connections(self.actor)
+        self.assertEqual(listed["bank_name"], "Example Bank")
+        self.assertNotIn("approved_account", listed)
         self.assertEqual(opened["sync_configuration"], {"mode": "manual"})
         self.assertEqual(listed["sync_configuration"], opened["sync_configuration"])
         grant = self.one(select(ProviderGrant.__table__))

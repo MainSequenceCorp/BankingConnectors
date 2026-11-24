@@ -25,19 +25,18 @@ to send to Finance. Banking cannot move money.
    return to Banking.
 4. Review the accounts your bank approved. Choose **Link account** beside the
    account you want, even if only one appears. It then shows as **Connected**
-   in **Connections**. If you close Banking before selecting, choose the same
+   in **Accounts**. If you close Banking before selecting, choose the same
    operating company to reopen your valid approval.
 
 ### Set up automatic sync
 
-Open **Connections** and choose **Automatic sync** on the account. Choose **Daily** for reads at midnight UTC every day or **Weekly** for Monday at midnight UTC. Check the period shown and choose **Save changes**. Choose **Off** in the same place to stop automatic reads. You can close the browser. In local ERP, the local ERP service must be running for the Job to execute.
+Select an account under **Accounts** and open its **Schedule** tab. Choose **Daily** for reads at midnight UTC every day or **Weekly** for Monday at midnight UTC. Check the period shown and choose **Save changes**. Choose **Off** in the same place to stop automatic reads. You can close the browser. In local ERP, the local ERP service must be running for the Job to execute.
 
 After a read, choose **Sync history** to review that account's periods and transactions.
 
 ### Send transactions to Finance
 
-Under **Connections**, choose **Sync transactions** on the account you want to
-review. Enter a date range and select **Sync and preview**.
+Select an account, open **Transactions** and choose **Sync transactions**. Enter a date range and select **Sync and preview**.
 Review the amount, dates, counterparty and payment references supplied by the
 bank. Select **Submit booking to Finance** for each transaction you want Finance
 to review.
@@ -45,12 +44,11 @@ Open **Finance → Bank reconciliation** to review what you selected.
 
 ### Disconnect an account
 
-Open **Connections**, find the account, and choose
-**Disconnect bank account**.
+Select the account, open **Overview**, choose **Disconnect account** and confirm.
 
 ## Understand what you see
 
-In **Connections**, read **Sync configuration** on the account's row. **Manual only** means you start each sync and choose its booking dates. **Next sync** shows **Not scheduled**. The row also shows when you linked the account and when its last sync finished, with the time zone. **Date unavailable** means Banking has no recorded timestamp. View saved accounting records in **Finance**.
+**Overview** shows when the account was linked. **Schedule** shows the saved frequency and next sync time. With automatic sync off, you can still sync a date range from **Transactions**. **Sync history** shows the last sync time and recent scheduled periods. **Date unavailable** means Banking has no recorded timestamp. View saved accounting records in **Finance**.
 
 When Banking shows that online connections are in test mode, the bank
 authorization uses a simulated account.

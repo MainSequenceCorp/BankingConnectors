@@ -8,6 +8,7 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
+from banking_provider_contracts import Consent
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -164,7 +165,7 @@ class ProviderConfigurationTests(TestCase):
         account = SimpleNamespace(
             stable_key="same-bank-account", reference="reference", currency="EUR", masked_identifier="•••• 3201"
         )
-        consent = SimpleNamespace(status="active", expires_at=datetime.now(UTC) + timedelta(days=1))
+        consent = Consent("fixture-consent", attempt["bank"], "active", datetime.now(UTC) + timedelta(days=1))
         fingerprints = {}
         for key, mode in ((LIVE_KEY, "live"), (SANDBOX_KEY, "sandbox")):
             service = self.provider_service(key)

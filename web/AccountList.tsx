@@ -4,12 +4,13 @@ import {
 } from "@dev-mainsequence/command-center-sdk/resource";
 import { ResourceListPage } from "@dev-mainsequence/command-center-sdk/views";
 
-export function AccountList<T>({ id, title, rows, getId, columns, headerAction, empty }: {
+export function AccountList<T>({ id, title, rows, getId, columns, headerAction, empty, renderItem }: {
   id: string;
   title: string;
   rows: readonly T[];
   getId: (row: T) => string;
   columns: ResourceColumnDefinition<T, ReactNode>[];
+  renderItem?: (row: T) => ReactNode;
   headerAction?: ReactNode;
   empty?: string;
 }) {
@@ -25,7 +26,7 @@ export function AccountList<T>({ id, title, rows, getId, columns, headerAction, 
   const definition = defineResourceApplication({ id, label: title, itemLabel: "account", adapter, getId, columns });
   return <div className="banking-account-list">
     <ResourceListPage embedded definition={definition} tablePresentation="auto" searchable={false}
-      headerAccessory={headerAction} emptyContent={empty} />
+      renderCard={renderItem} headerAccessory={headerAction} emptyContent={empty} />
   </div>;
 }
 

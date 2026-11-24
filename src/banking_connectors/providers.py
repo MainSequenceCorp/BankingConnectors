@@ -614,6 +614,7 @@ class ProviderService:
         selected = dict(
             source_uid=str(source["uid"]),
             account_reference=account.reference,
+            bank_name=consent.bank_name,
             expires_at=consent.expires_at.isoformat(),
         )
         steps.append(

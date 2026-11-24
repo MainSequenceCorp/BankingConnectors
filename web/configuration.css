@@ -5,12 +5,6 @@
   color: inherit;
 }
 
-.banking-sync-configuration .cc-resource-icon-label-cell__label-text,
-.banking-sync-configuration .cc-resource-icon-label-cell__meta {
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
-
 .banking-actions {
   align-items: center;
   display: flex;
@@ -18,3 +12,24 @@
   gap: var(--application-card-header-gap);
   min-inline-size: 0;
 }
+
+.banking-workspace[data-split="true"] {
+  display: grid;
+  grid-template-columns: clamp(13rem, 28%, 18rem) minmax(0, 1fr);
+  gap: var(--application-card-header-gap);
+}
+.banking-directory, .banking-detail { min-inline-size: 0; }
+.banking-workspace[data-split="true"] > .banking-directory {
+  border-inline-end: 1px solid var(--border);
+  padding-inline-end: var(--application-card-header-gap);
+}
+.banking-directory .cc-resource-card-grid { grid-template-columns: minmax(0, 1fr); }
+.banking-directory .cc-resource-card-grid__item { padding: 0; border: 0; background: transparent; }
+.banking-account-choice { inline-size: 100%; justify-content: flex-start; text-align: start; white-space: normal; }
+.banking-account-choice .cc-resource-icon-label-cell__label-text { white-space: normal; overflow-wrap: anywhere; }
+.banking-account-heading { display: flex; flex-wrap: wrap; gap: var(--application-card-header-gap); align-items: center; justify-content: space-between; }
+.banking-account-heading h2 { margin: 0; overflow-wrap: anywhere; }
+.banking-facts { display: grid; grid-template-columns: fit-content(45%) minmax(0, 1fr); gap: .5rem 1rem; margin: 0; }
+.banking-facts dt { color: var(--muted-foreground); }
+.banking-facts dd { margin: 0; overflow-wrap: anywhere; }
+.banking-disconnect { border-block-start: 1px solid var(--border); padding-block-start: var(--application-card-header-gap); }

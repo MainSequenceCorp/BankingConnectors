@@ -134,6 +134,7 @@ class Service:
                 SourceAccount.adapter_key,
                 ProviderGrant.revoked.label("upstream_revoked"),
                 ProviderCheckpoint.completed_run_uid.label("completed_sync"),
+                ProviderAuthorizationAttempt.selected.label("approved_account"),
                 ProviderCredential.mode,
             )
             .join(SourceAccount, SourceConnection.source_uid == SourceAccount.uid)
@@ -177,6 +178,9 @@ class Service:
             result["masked_label"] = public_account_label(row)
         if row.get("mode"):
             result["mode"] = row["mode"]
+        bank_name = (row.get("approved_account") or {}).get("bank_name")
+        if bank_name:
+            result["bank_name"] = bank_name
         if "adapter_key" in row:
             online = row["adapter_key"] == DISTYRA_ADAPTER_KEY and row["state"] == "active"
             result["sync_configuration"] = public_schedule(row) if online else {"mode": "off"}
@@ -185,6 +189,8 @@ class Service:
         for field in ("linked_at", "last_synced_at"):
             result[field] = instant(row[field]).astimezone(UTC).isoformat() if row.get(field) else None
         if "completed_sync" in row:
+            if row["state"] == "active":
+                result["latest_run_uid"] = row["completed_sync"]
             result["has_synced"] = bool(row["completed_sync"] or row.get("last_synced_at"))
         return result
 
