@@ -31,6 +31,7 @@ from src.banking_connectors.contracts import (
     RedeemInput,
     Transaction,
 )
+from src.banking_connectors.connector_base import worker_run_receipt
 from src.banking_connectors.coverage import COUNTRY_PATTERN, business_bank_coverage
 from src.banking_connectors.providers import (
     ProviderService,
@@ -305,9 +306,9 @@ def create_app(*, local=False):
         return service
 
     @application.get(ROOT + "/scheduled-reads/readiness/", include_in_schema=False)
-    def scheduled_readiness(request: Request):
+    def scheduled_readiness(request: Request, job_run_uid: UUID | None = None):
         scheduled_service(request)
-        return {"ready": True}
+        return worker_run_receipt(required_sync_job(), job_run_uid) if job_run_uid else {"ready": True}
 
     @application.post(ROOT + "/scheduled-reads/run/", include_in_schema=False)
     def scheduled_reads(request: Request, command: ScheduledBatch):
