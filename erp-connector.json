@@ -1,0 +1,5 @@
+{
+  "connector_key": "banking",
+  "site_name": "Banking configuration",
+  "required_module_keys": ["finance"]
+}

@@ -195,7 +195,7 @@ class ERP:
                         code = None
                     if isinstance(code, str) and code in INACTIVE_WORKFLOW_ERRORS:
                         raise BankingError(
-                            response.status_code, code, "Bank reconciliation is inactive in ERP"
+                            response.status_code, code, "Banking's Finance integration is unavailable in ERP"
                         )
                 raise BankingError(
                     response.status_code, "erp_admission", "ERP denied this banking action"

@@ -10,7 +10,7 @@ requires-python = ">=3.13"
 dependencies = [
   "banking-provider-contracts==1.1.0",
   "banking-provider-distyra==0.2.0",
-  "erp-connector-base==0.1.6",
+  "erp-connector-base==0.1.7",
   "fastapi>=0.110,<1",
   "mainsequence==9.0.41",
   "mainsequence-metatable==0.1.83",
@@ -79,4 +79,4 @@ known-first-party = ["api", "mainsequence", "src"]
 [tool.uv.sources]
 banking-provider-contracts = { path = "packages/provider-contracts" }
 banking-provider-distyra = { path = "providers/distyra" }
-erp-connector-base = { path = "vendor/erp_connector_base-0.1.6-py3-none-any.whl" }
+erp-connector-base = { path = "vendor/erp_connector_base-0.1.7-py3-none-any.whl" }

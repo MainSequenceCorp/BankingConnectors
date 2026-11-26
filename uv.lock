@@ -106,7 +106,7 @@ requires-dist = [
     { name = "banking-provider-contracts", directory = "packages/provider-contracts" },
     { name = "banking-provider-distyra", directory = "providers/distyra" },
     { name = "cryptography", specifier = ">=46" },
-    { name = "erp-connector-base", path = "vendor/erp_connector_base-0.1.6-py3-none-any.whl" },
+    { name = "erp-connector-base", path = "vendor/erp_connector_base-0.1.7-py3-none-any.whl" },
     { name = "fastapi", specifier = ">=0.110,<1" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "mainsequence", specifier = "==9.0.41" },
@@ -416,14 +416,14 @@ wheels = [
 
 [[package]]
 name = "erp-connector-base"
-version = "0.1.6"
-source = { path = "vendor/erp_connector_base-0.1.6-py3-none-any.whl" }
+version = "0.1.7"
+source = { path = "vendor/erp_connector_base-0.1.7-py3-none-any.whl" }
 dependencies = [
     { name = "mainsequence" },
     { name = "mainsequence-metatable" },
 ]
 wheels = [
-    { filename = "erp_connector_base-0.1.6-py3-none-any.whl", hash = "sha256:a52d3be7439d2222ba6656771fa3af012d840a9c5ecb50080f8bdbd3ebc44caa" },
+    { filename = "erp_connector_base-0.1.7-py3-none-any.whl", hash = "sha256:9a234e8ee9cd6796fc4f08605e45ddeeddcdc7a752ad27bb0454dc09543acdc3" },
 ]
 
 [package.metadata]
