@@ -16,7 +16,13 @@ const query = "?binding=" + encodeURIComponent(binding);
 type Source = { uid: string; company_uid: string; masked_label: string; currency_code?: string };
 type Company = { uid: string; name: string };
 type Manifest = { providers: Provider[] };
-type Access = { can_configure: boolean };
+type Access = { can_read: boolean; can_configure: boolean; erp_status: "ready" | "inactive" | "restricted" | "unavailable" };
+
+const erpNotices = {
+  inactive: "Bank reconciliation is inactive in ERP. You can view or disconnect your existing bank connections.",
+  restricted: "Your ERP permissions limit what you can configure in Banking.",
+  unavailable: "Banking could not check ERP access. You can view or disconnect your existing bank connections.",
+};
 
 function companyName(company: Company): string | undefined {
   const name = company.name?.trim();
@@ -38,7 +44,7 @@ function CompanyPicker({ companies, value, onChange }: { companies: Company[]; v
 
 export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   const [setup, setSetup] = useState<{ access: Access; manifest: Manifest; sources: Source[]; grants: BankGrant[]; companies: Company[] }>();
-  const [ownedGrants, setOwnedGrants] = useState<BankGrant[]>([]);
+  const [ownedGrants, setOwnedGrants] = useState<BankGrant[]>();
   const [bankCountries, setBankCountries] = useState<string[]>([]);
   const [companyUid, setCompanyUid] = useState("");
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
@@ -53,8 +59,9 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   const narrow = viewport.breakpoint === "xs" || viewport.breakpoint === "sm";
   const actionSize = viewport.coarsePointer ? "medium" : "small";
   const canConfigure = setup?.access.can_configure === true;
+  const erpStatus = setup?.access.erp_status;
   const provider = setup?.manifest.providers[0];
-  const grants = setup?.grants ?? ownedGrants;
+  const grants = setup?.grants ?? ownedGrants ?? [];
   const accounts = grants.filter(grant => grant.state !== "closed" || setup?.sources.some(source => source.uid === grant.source_uid));
   const selected = accounts.find(grant => grant.uid === selectedUid) ?? accounts[0];
   const addingBank = screen === "add" && canConfigure;
@@ -108,19 +115,15 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
     const get = <T,>(path: string) => request<T>(path, undefined, controller.signal);
     void (async () => {
       try {
-        const readGrants = async () => {
-          const grants = await get<{ items: BankGrant[] }>("/connections/" + query);
+        const owned = get<{ items: BankGrant[] }>("/connections/" + query).then(grants => {
           if (!controller.signal.aborted) setOwnedGrants(grants.items);
           return grants.items;
-        };
-        const access = await get<Access>("/configuration/").catch(async error => {
-          // An owner can still disconnect after losing ordinary workflow access.
-          if (!controller.signal.aborted) await readGrants();
-          throw error;
         });
+        const [access, grants] = await Promise.all([get<Access>("/configuration/"), owned]);
         if (controller.signal.aborted) return;
-        const grants = await readGrants();
-        const [manifest, sources] = await Promise.all([get<Manifest>("/manifest/"), get<{ items: Source[] }>("/banking/source-accounts/" + query)]);
+        const [manifest, sources] = access.can_read !== false
+          ? await Promise.all([get<Manifest>("/manifest/"), get<{ items: Source[] }>("/banking/source-accounts/" + query)])
+          : [{ providers: [] }, { items: [] }];
         const companies: Company[] = [];
         if (access.can_configure && (manifest.providers.length || sources.items.length)) {
           let pageIndex = 0;
@@ -164,8 +167,12 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
       {failure}<Button size={actionSize} variant="ghost" onClick={() => setRevision(value => value + 1)}>Reload</Button>
     </p>}
     {notice && <p role="status">{notice}</p>}
-    {!setup && !failure && <p role="status">Loading bank connections…</p>}
-    {(setup || accounts.length > 0) && <div className="banking-workspace" data-split={!narrow && (accounts.length > 0 || addingBank)}>
+    {erpStatus && erpStatus !== "ready" && <p role="status" className="banking-actions">
+      {erpNotices[erpStatus]}
+      {erpStatus === "unavailable" && <Button size={actionSize} variant="ghost" onClick={() => setRevision(value => value + 1)}>Retry</Button>}
+    </p>}
+    {!setup && !failure && <p role="status">{ownedGrants ? "Checking ERP access…" : "Loading bank connections…"}</p>}
+    {(setup || ownedGrants) && <div className="banking-workspace" data-split={!narrow && (accounts.length > 0 || addingBank)}>
       <div ref={listRef} hidden={!showList} className="banking-directory">
         <AccountList id="connected-accounts" title="Accounts" rows={accounts} getId={row => row.uid}
           empty="No bank connections yet" columns={[{ id: "account", header: "Account", renderCell: accountLabel }]} headerAction={canConfigure &&

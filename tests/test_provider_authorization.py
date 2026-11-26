@@ -21,8 +21,32 @@ from src.banking_connectors.models import (
     SourceConnection,
 )
 from src.banking_connectors.providers import ProviderService
-from src.banking_connectors.runtime import BankingError, canonical
+from src.banking_connectors.runtime import BankingError, ERP, canonical
 from src.banking_connectors.service import Service, instant
+
+
+class BankingConfigurationAccessTests(TestCase):
+    def test_unregistered_workflow_loads_configuration_without_admitting_actions(self):
+        actor = uuid4()
+        erp = ERP(SimpleNamespace(scope=uuid4(), erp_release=uuid4(), local_origin=None))
+        peer = Mock()
+        peer.request.return_value.status_code = 404
+        peer.request.return_value.json.return_value = {"error": {"code": "integration_not_found"}}
+        with patch("src.banking_connectors.runtime.ResourceRelease.get", return_value=peer):
+            self.assertEqual(erp.configuration_access(actor), {
+                "can_read": False, "can_configure": False, "erp_status": "inactive",
+            })
+            peer.request.assert_called_once()
+            with self.assertRaises(BankingError) as denied:
+                erp.admit(actor, configure=True)
+        self.assertEqual(denied.exception.status, 404)
+
+    def test_erp_timeout_loads_configuration_without_configure_access(self):
+        erp = ERP(SimpleNamespace(scope=uuid4(), erp_release=uuid4(), local_origin=None))
+        with patch("src.banking_connectors.runtime.ResourceRelease.get", side_effect=TimeoutError):
+            self.assertEqual(erp.configuration_access(uuid4()), {
+                "can_read": False, "can_configure": False, "erp_status": "unavailable",
+            })
 
 
 class AuthorizationRecoveryTests(TestCase):

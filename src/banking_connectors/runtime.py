@@ -25,6 +25,8 @@ PEER_HEADER = "X-ERP-Connector-Local-Token"
 FENCE_PATH = "/api/finance/v1/intake/grant-fences/"
 BANK_ACCOUNT_OPTIONS_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-options/"
 BANK_ACCOUNT_LINK_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-link/"
+ADMISSION_PATH = f"/api/erp/v1/integrations/{BINDING}/admission/"
+INACTIVE_WORKFLOW_ERRORS = {"integration_not_found", "integration_disabled", "module_disabled"}
 BANK_LINK_ERRORS = {
     "company_currency": "Choose a bank account in your operating company’s currency.",
     "company_scope": "Choose a Finance account for this operating company.",
@@ -186,6 +188,15 @@ class ERP:
                 if code in BANK_LINK_ERRORS:
                     raise BankingError(response.status_code, code, BANK_LINK_ERRORS[code])
             if response.status_code in {401, 403, 404, 409, 422}:
+                if route == ADMISSION_PATH and response.status_code in {403, 404}:
+                    try:
+                        code = response.json()["error"]["code"]
+                    except (KeyError, TypeError, ValueError):
+                        code = None
+                    if isinstance(code, str) and code in INACTIVE_WORKFLOW_ERRORS:
+                        raise BankingError(
+                            response.status_code, code, "Bank reconciliation is inactive in ERP"
+                        )
                 raise BankingError(
                     response.status_code, "erp_admission", "ERP denied this banking action"
                 )
@@ -201,7 +212,7 @@ class ERP:
 
     def admit(self, actor, *, configure=False):
         data = self.post(
-            f"/api/erp/v1/integrations/{BINDING}/admission/",
+            ADMISSION_PATH,
             {"actor_uid": str(actor), **({"operation": "configure"} if configure else {})},
         )
         if (
@@ -212,6 +223,22 @@ class ERP:
         ):
             raise BankingError(403, "binding_mismatch", "ERP returned an invalid banking binding")
         return uuid(data["installation_uid"]), data["binding_generation"]
+
+    def configuration_access(self, actor):
+        can_read = False
+        try:
+            self.admit(actor)
+            can_read = True
+            self.admit(actor, configure=True)
+        except BankingError as exc:
+            if exc.code in INACTIVE_WORKFLOW_ERRORS:
+                return {"can_read": False, "can_configure": False, "erp_status": "inactive"}
+            if exc.code == "erp_unavailable":
+                return {"can_read": False, "can_configure": False, "erp_status": "unavailable"}
+            if exc.status == 403:
+                return {"can_read": can_read, "can_configure": False, "erp_status": "restricted"}
+            raise
+        return {"can_read": True, "can_configure": True, "erp_status": "ready"}
 
     def operating_companies(self, actor, *, company_uid=None, page_index=0):
         payload = {"actor_uid": str(actor), "page_index": page_index}

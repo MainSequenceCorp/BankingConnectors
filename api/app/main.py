@@ -226,17 +226,7 @@ def create_app(*, local=False):
 
     @application.get(ROOT + "/configuration/")
     def configuration(request: Request):
-        actor = identify(request)
-        service = current()
-        service.erp.admit(actor)
-        try:
-            service.erp.admit(actor, configure=True)
-            can_configure = True
-        except BankingError as exc:
-            if exc.status != 403:
-                raise
-            can_configure = False
-        return {"can_configure": can_configure}
+        return current().erp.configuration_access(identify(request))
 
     @application.get(ROOT + "/operating-companies/")
     def operating_companies(request: Request, page_index: int = Query(0, ge=0, le=100000)):
