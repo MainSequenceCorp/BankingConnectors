@@ -21,7 +21,7 @@ from src.banking_connectors.models import (
     SourceConnection,
 )
 from src.banking_connectors.providers import ProviderService
-from src.banking_connectors.runtime import BankingError, ERP, canonical
+from src.banking_connectors.runtime import FENCE_PATH, BankingError, ERP, canonical
 from src.banking_connectors.service import Service, instant
 
 
@@ -32,7 +32,7 @@ class BankingConfigurationAccessTests(TestCase):
         peer = Mock()
         peer.request.return_value.status_code = 404
         peer.request.return_value.json.return_value = {"error": {"code": "integration_not_found"}}
-        with patch("src.banking_connectors.runtime.ResourceRelease.get", return_value=peer):
+        with patch("src.banking_connectors.runtime.ResourceRelease.by_uid", return_value=peer):
             self.assertEqual(erp.configuration_access(actor), {
                 "can_read": False, "can_configure": False, "erp_status": "inactive",
             })
@@ -43,10 +43,17 @@ class BankingConfigurationAccessTests(TestCase):
 
     def test_erp_timeout_loads_configuration_without_configure_access(self):
         erp = ERP(SimpleNamespace(scope=uuid4(), erp_release=uuid4(), local_origin=None))
-        with patch("src.banking_connectors.runtime.ResourceRelease.get", side_effect=TimeoutError):
+        with patch("src.banking_connectors.runtime.ResourceRelease.by_uid", side_effect=TimeoutError):
             self.assertEqual(erp.configuration_access(uuid4()), {
                 "can_read": False, "can_configure": False, "erp_status": "unavailable",
             })
+
+    def test_requester_handoff_matches_the_inbound_person(self):
+        actor = uuid4()
+        with patch("src.banking_connectors.runtime.User.get_logged_user", return_value=SimpleNamespace(uid=actor)):
+            self.assertTrue(ERP.acts_for_requester("/admission/", {"actor_uid": str(actor)}))
+            self.assertFalse(ERP.acts_for_requester("/admission/", {"actor_uid": str(uuid4())}))
+            self.assertFalse(ERP.acts_for_requester(FENCE_PATH, {"actor_uid": str(actor), "action": "close"}))
 
 
 class AuthorizationRecoveryTests(TestCase):

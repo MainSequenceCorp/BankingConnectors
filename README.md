@@ -13,6 +13,10 @@ For connector development, run `uv run --locked erp-connector-base copy-skills -
 
 In ERP, open **Settings → Connectors → Banking → Configure**. ERP opens a modal containing the Vite site built from this repository. The site uses its own FastAPI release and receives its delegated credential directly from Command Center. Closing the modal returns to ERP.
 
+Banking forwards the verified person to ERP for interactive Finance operations.
+Its deployment workflow enables requester delegation, and ERP applies the
+person's Finance permissions through Banking's registered API identity.
+
 **Find your bank** lists banks available to connect in the current environment.
 Accounts and bookings already recorded with Finance continue to be available
 there. See the [setup guide](docs/setup.md).

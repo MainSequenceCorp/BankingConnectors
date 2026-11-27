@@ -3,6 +3,7 @@ name: banking-connector
 resources:
   - key: banking
     kind: fastapi
+    acts_for_requester: true
     access:
       branch: reader
       branches:

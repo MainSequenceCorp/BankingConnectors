@@ -15,7 +15,10 @@ from erp_connector_base.registration import erp_release
 from metatables import MetaTable, configure_local_client, get_runtime_status
 from metatables.compiled_sql.v1 import compile_sqlalchemy_statement, compile_sqlalchemy_statements
 
-from mainsequence.client import ResourceRelease
+from mainsequence.client import ResourceRelease, User
+from mainsequence.client.exceptions import PermissionDeniedError
+from mainsequence.client.release_calls import ReleaseRequesterError
+from mainsequence.server.fastapi import RequestIdentityError
 
 from .contracts import BINDING
 from .models import MODELS, NAMESPACE
@@ -158,6 +161,16 @@ class ERP:
     def __init__(self, config):
         self.config = config
 
+    @staticmethod
+    def acts_for_requester(route, payload):
+        if route == FENCE_PATH and payload.get("action") == "close":
+            return False
+        try:
+            caller = User.get_logged_user()
+        except RequestIdentityError:
+            return False
+        return str(caller.uid) == str(payload.get("actor_uid"))
+
     def post(self, route, payload, *, origin=None, release=None):
         try:
             if self.config.local_origin:
@@ -168,13 +181,14 @@ class ERP:
                         headers={PEER_HEADER: self.config.peer_token},
                     )
             else:
-                response = ResourceRelease.get(pk=str(release or self.config.erp_release)).request(
+                response = ResourceRelease.by_uid(release or self.config.erp_release).request(
                     "POST",
                     route,
                     json=payload,
                     timeout=8,
                     ready_timeout=10,
                     idempotent=True,
+                    act_for_requester=self.acts_for_requester(route, payload),
                     allow_redirects=False,
                 )
             if route == FENCE_PATH and response.status_code == 409:
@@ -209,6 +223,8 @@ class ERP:
             return response.json()
         except BankingError:
             raise
+        except (PermissionDeniedError, ReleaseRequesterError) as exc:
+            raise BankingError(403, "erp_admission", "ERP denied this banking action") from exc
         except Exception as exc:
             raise BankingError(
                 503, "erp_unavailable", "ERP banking authorization is unavailable"
