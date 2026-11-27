@@ -186,7 +186,7 @@ class ERP:
                     route,
                     json=payload,
                     timeout=timeout,
-                    ready_timeout=10,
+                    ready_timeout=30,
                     idempotent=True,
                     act_for_requester=self.acts_for_requester(route, payload),
                     allow_redirects=False,

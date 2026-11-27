@@ -67,6 +67,7 @@ class BankingConfigurationAccessTests(TestCase):
         ):
             self.assertEqual(erp.operating_companies(actor), {"items": []})
         self.assertEqual(peer.request.call_args.kwargs["timeout"], 25)
+        self.assertEqual(peer.request.call_args.kwargs["ready_timeout"], 30)
         self.assertIs(peer.request.call_args.kwargs["act_for_requester"], True)
 
 
