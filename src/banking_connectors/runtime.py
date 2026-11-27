@@ -171,10 +171,10 @@ class ERP:
             return False
         return str(caller.uid) == str(payload.get("actor_uid"))
 
-    def post(self, route, payload, *, origin=None, release=None):
+    def post(self, route, payload, *, origin=None, release=None, timeout=8):
         try:
             if self.config.local_origin:
-                with httpx.Client(timeout=8, trust_env=False, follow_redirects=False) as client:
+                with httpx.Client(timeout=timeout, trust_env=False, follow_redirects=False) as client:
                     response = client.post(
                         loopback_origin(origin or self.config.local_origin) + route,
                         json=payload,
@@ -185,7 +185,7 @@ class ERP:
                     "POST",
                     route,
                     json=payload,
-                    timeout=8,
+                    timeout=timeout,
                     ready_timeout=10,
                     idempotent=True,
                     act_for_requester=self.acts_for_requester(route, payload),
@@ -264,7 +264,7 @@ class ERP:
         payload = {"actor_uid": str(actor), "page_index": page_index}
         if company_uid is not None:
             payload["operating_company_uid"] = str(company_uid)
-        return self.post(f"/api/erp/v1/integrations/{BINDING}/operating-companies/", payload)
+        return self.post(f"/api/erp/v1/integrations/{BINDING}/operating-companies/", payload, timeout=25)
 
     def deliver(self, actor, installation, generation, items):
         from fastapi.encoders import jsonable_encoder
