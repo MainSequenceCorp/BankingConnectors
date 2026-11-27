@@ -3,6 +3,10 @@
 from erp_connector_base.manifest import connector_manifest
 from erp_connector_base.migrations import migrate_hosted
 from erp_connector_base.registration import (
+    current_site,
+    erp_release,
+    optional_references,
+    register,
     require_job_context as _require_job_context,
     worker_run_receipt,
 )
@@ -25,4 +29,14 @@ def require_job_context(operation):
     return _require_job_context(operation, readiness_path="/api/connector/v1/scheduled-reads/readiness/")
 
 
-__all__ = ["banking_api_release", "connector_manifest", "migrate_hosted", "require_job_context", "worker_run_receipt"]
+__all__ = [
+    "banking_api_release",
+    "connector_manifest",
+    "current_site",
+    "erp_release",
+    "migrate_hosted",
+    "optional_references",
+    "register",
+    "require_job_context",
+    "worker_run_receipt",
+]

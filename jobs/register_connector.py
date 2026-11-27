@@ -3,10 +3,14 @@
 import json
 from pathlib import Path
 
-from erp_connector_base.registration import current_site, erp_release, optional_references, register
-
 from mainsequence.code_repository_context import require_code_repository_branch_context
-from src.banking_connectors.connector_base import banking_api_release
+from src.banking_connectors.connector_base import (
+    banking_api_release,
+    current_site,
+    erp_release,
+    optional_references,
+    register,
+)
 
 
 def main() -> None:
