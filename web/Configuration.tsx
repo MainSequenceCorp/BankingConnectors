@@ -19,7 +19,7 @@ type Manifest = { providers: Provider[] };
 type Access = { can_read: boolean; can_configure: boolean; erp_status: "ready" | "inactive" | "restricted" | "unavailable" };
 
 const erpNotices = {
-  inactive: "Banking's Finance integration is unavailable in ERP. You can view or disconnect your existing bank connections.",
+  inactive: "Banking requires Finance to be active and Banking to be switched on in ERP. You can view or disconnect existing bank connections.",
   restricted: "Your ERP permissions limit what you can configure in Banking.",
   unavailable: "Banking could not check ERP access. You can view or disconnect your existing bank connections.",
 };

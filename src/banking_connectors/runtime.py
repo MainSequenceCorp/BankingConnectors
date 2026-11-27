@@ -26,7 +26,11 @@ FENCE_PATH = "/api/finance/v1/intake/grant-fences/"
 BANK_ACCOUNT_OPTIONS_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-options/"
 BANK_ACCOUNT_LINK_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-link/"
 ADMISSION_PATH = f"/api/erp/v1/integrations/{BINDING}/admission/"
-INACTIVE_WORKFLOW_ERRORS = {"integration_not_found", "integration_disabled", "module_disabled"}
+INACTIVE_WORKFLOW_ERRORS = {
+    "integration_not_found": "Banking is still registering with ERP.",
+    "integration_disabled": "Banking is switched off in ERP.",
+    "module_disabled": "The Finance module is inactive in ERP.",
+}
 BANK_LINK_ERRORS = {
     "company_currency": "Choose a bank account in your operating company’s currency.",
     "company_scope": "Choose a Finance account for this operating company.",
@@ -195,7 +199,7 @@ class ERP:
                         code = None
                     if isinstance(code, str) and code in INACTIVE_WORKFLOW_ERRORS:
                         raise BankingError(
-                            response.status_code, code, "Banking's Finance integration is unavailable in ERP"
+                            response.status_code, code, INACTIVE_WORKFLOW_ERRORS[code]
                         )
                 raise BankingError(
                     response.status_code, "erp_admission", "ERP denied this banking action"

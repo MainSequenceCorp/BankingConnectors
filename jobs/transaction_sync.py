@@ -25,21 +25,10 @@ def local_batch():
 
 
 def banking_release():
-    from mainsequence.client import ResourceRelease
-    from src.banking_connectors.connector_base import require_job_context
+    from src.banking_connectors.connector_base import banking_api_release, require_job_context
 
     ctx, _ = require_job_context("Scheduled Banking Job")
-    releases = ResourceRelease.filter(release_kind="fastapi", timeout=12)
-    matched = [
-        r
-        for r in releases
-        if r.code_repository_branch_uid == ctx.code_repository_branch_uid
-        and r.release_kind == "fastapi"
-    ]
-    if len(matched) != 1:
-        raise RuntimeError("Could not resolve the Banking API on the Job branch")
-
-    return matched[0]
+    return banking_api_release(ctx.code_repository_branch_uid)
 
 
 def hosted_batch():
