@@ -15,8 +15,46 @@ from banking_provider_contracts import (
     Observation,
     Page,
     ProviderError,
+    ProviderFailure,
     ProviderMode,
 )
+
+CREATE_REJECTIONS = {
+    "account_deletion_pending", "business_verification_pending", "business_verification_required",
+    "connect_mode_unavailable", "connect_unconfigured", "connect_sandbox_unconfigured",
+    "insufficient_scope", "invalid_bank_id", "invalid_country", "invalid_key", "invalid_request",
+    "missing_authorization", "plan_upgrade_required", "suspended", "test_mode_unsupported",
+    "unauthorized", "unknown_aspsp", "validation_failed",
+}
+
+
+def error_code(value):
+    return value if isinstance(value, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", value) else None
+
+
+def safe_request_id(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) and not value.startswith("sk_"):
+        return value
+    return None
+
+
+def response_failure(response, *, creating=False):
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    code = error_code(payload.get("error"))
+    status = response.status_code
+    confirmed = creating and (
+        status == 402 or (status in {400, 401, 403, 422} and code in CREATE_REJECTIONS)
+    )
+    return ProviderFailure(
+        status, code,
+        safe_request_id(response.headers.get("X-Request-Id")) or safe_request_id(payload.get("request_id")),
+        confirmed_rejection=confirmed,
+    )
 
 
 class Distyra:
@@ -59,19 +97,14 @@ class Distyra:
             raise ProviderError(
                 503, "provider_unavailable", "The bank data service could not be reached"
             ) from exc
-        if response.status_code == 429:
-            raise ProviderError(429, "provider_quota", "The bank data fetch limit was reached")
-        if response.status_code == 402:
-            raise ProviderError(
-                409, "provider_billing", "The bank data service declined this operation for billing"
-            )
-        if response.status_code == 409:
-            raise ProviderError(
-                409, "provider_consent", "Check the bank connection or renew consent"
-            )
         if response.status_code not in {200, 201, 204}:
+            status, code, message = {
+                429: (429, "provider_quota", "The bank data fetch limit was reached"),
+                402: (409, "provider_billing", "The bank data service declined this operation for billing"),
+                409: (409, "provider_consent", "Check the bank connection or renew consent"),
+            }.get(response.status_code, (502, "provider_rejected", "The bank data service rejected the request"))
             raise ProviderError(
-                502, "provider_rejected", "The bank data service rejected the request"
+                status, code, message, failure=response_failure(response, creating=method == "POST" and path == "connections")
             )
         try:
             body = (
@@ -82,7 +115,9 @@ class Distyra:
             if not isinstance(body, dict):
                 raise ValueError
         except ValueError as exc:
-            raise ProviderError(502, "provider_response", "Unexpected bank data response") from exc
+            raise ProviderError(
+                502, "provider_response", "Unexpected bank data response", failure=response_failure(response)
+            ) from exc
         return body, response.headers
 
     def banks(self, country):
@@ -99,7 +134,7 @@ class Distyra:
         ]
 
     def start(self, country, bank, request_id):
-        data, _ = self.request(
+        data, headers = self.request(
             "POST",
             "connections",
             json={
@@ -122,7 +157,10 @@ class Distyra:
                 raise ValueError
             return Authorization(str(UUID(data["connection_id"])), url)
         except (KeyError, TypeError, ValueError) as exc:
-            raise ProviderError(502, "provider_response", "Unexpected bank authorization") from exc
+            raise ProviderError(
+                502, "provider_response", "Unexpected bank authorization",
+                failure=ProviderFailure(None, request_id=safe_request_id(headers.get("X-Request-Id"))),
+            ) from exc
 
     def consent(self, reference, country, bank):
         data, _ = self.request("GET", f"connections/{UUID(reference)}")

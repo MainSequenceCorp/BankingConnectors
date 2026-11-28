@@ -5,7 +5,7 @@ import logging
 import os
 import re
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import date, timedelta
 from hashlib import sha256
 from hmac import digest as hmac_digest
@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
-from banking_provider_contracts import BankAdapterV1, ProviderError, ProviderMode
+from banking_provider_contracts import BankAdapterV1, ProviderError, ProviderFailure, ProviderMode
 from pydantic import ValidationError
 from sqlalchemy import case, delete, insert, select, update
 
@@ -150,7 +150,21 @@ def provider_call(call, *args):
     try:
         return call(*args)
     except ProviderError as exc:
-        raise BankingError(exc.status, exc.code, str(exc)) from exc
+        failure = exc.failure
+        if failure:
+            logger.warning(
+                "Bank provider failure status=%s code=%s request_id=%s",
+                failure.http_status, failure.code, failure.request_id,
+            )
+        raise BankingError(exc.status, exc.code, str(exc), provider_failure=failure) from exc
+
+
+def recorded_rejection(row):
+    error = row["provider_failure"]
+    return BankingError(
+        error["status"], error["code"], error["message"],
+        provider_failure=ProviderFailure(**error["provider"]),
+    )
 
 
 class ProviderService:
@@ -244,7 +258,7 @@ class ProviderService:
                 Credential.uid == uuid(row["credential_uid"]), *rules
             )
         )
-        if not credential or (unexpired and instant(row["expires_at"]) <= now()):
+        if not credential or (unexpired and row["state"] != "rejected" and instant(row["expires_at"]) <= now()):
             raise BankingError(409, "provider_consent", "Start a fresh bank authorization")
         return row, credential
 
@@ -266,6 +280,8 @@ class ProviderService:
                 raise BankingError(
                     409, "request_conflict", "A request cannot authorize a different bank"
                 )
+            if row["state"] == "rejected":
+                raise recorded_rejection(row)
             if row["state"] == "creating":
                 return self.complete_start(row, credential)
             return self.public_attempt(row, include_link=True)
@@ -290,6 +306,52 @@ class ProviderService:
         self.base.transact([insert(Attempt).values(**row)])
         return self.complete_start(row, credential)
 
+    def start_at_provider(self, row, credential):
+        identifier = uuid(row["uid"])
+        started_at = now()
+        lease_until = started_at + timedelta(minutes=2)
+        unstarted = update(Attempt).where(
+            Attempt.uid == identifier,
+            Attempt.state == "creating",
+            Attempt.provider_reference.is_(None),
+            Attempt.encrypted_url.is_(None),
+        )
+        lease = unstarted.where(
+            Attempt.start_lease_until.is_(None) | (Attempt.start_lease_until <= started_at),
+        )
+        self.base.transact([guarded(
+            lease.values(start_lease_until=lease_until).returning(Attempt.uid),
+            "authorization_start_lease",
+        )])
+        finish = unstarted.where(Attempt.start_lease_until == lease_until)
+        try:
+            authorization = self.call(
+                credential, "start", row["country"], row["bank"], str(row["request_uid"])
+            )
+        except BankingError as exc:
+            values = {"start_lease_until": None}
+            failure = exc.provider_failure
+            if failure:
+                values["provider_failure"] = {
+                    "status": exc.status, "code": exc.code, "message": exc.message,
+                    "provider": asdict(failure),
+                }
+                if failure.confirmed_rejection:
+                    values["state"] = "rejected"
+            self.base.transact([guarded(
+                finish.values(**values).returning(Attempt.uid), "consent_attempt",
+            )])
+            raise
+        values = {
+            "provider_reference": authorization.reference,
+            "encrypted_url": self.seal(authorization.url, "url", identifier),
+            "start_lease_until": None,
+        }
+        self.base.transact([guarded(
+            finish.values(**values).returning(Attempt.uid), "consent_attempt",
+        )])
+        return authorization.url, {**row, **values}
+
     def complete_start(self, row, credential):
         identifier = uuid(row["uid"])
         if row.get("encrypted_url"):
@@ -297,24 +359,7 @@ class ProviderService:
         else:
             if row.get("provider_reference"):
                 raise BankingError(409, "authorization_link_lost", "Cancel this unfinished authorization and start again")
-            authorization = self.call(
-                credential, "start", row["country"], row["bank"], str(row["request_uid"])
-            )
-            url = authorization.url
-            values = {
-                "provider_reference": authorization.reference,
-                "encrypted_url": self.seal(url, "url", identifier),
-            }
-            self.base.transact(
-                [guarded(
-                    update(Attempt)
-                    .where(Attempt.uid == identifier, Attempt.state == "creating", Attempt.encrypted_url.is_(None))
-                    .values(**values)
-                    .returning(Attempt.uid),
-                    "consent_attempt",
-                )]
-            )
-            row = {**row, **values}
+            url, row = self.start_at_provider(row, credential)
         configured_hosts = os.environ.get(provider_env(self.provider, "AUTH_HOSTS"), "")
         hosts = {host.strip().lower() for host in configured_hosts.split(",") if host.strip()}
         hosts.update(self.factory.authorization_hosts)
@@ -345,12 +390,16 @@ class ProviderService:
 
     def resume(self, actor, identifier):
         row, credential = self.attempt(actor, identifier)
+        if row["state"] == "rejected":
+            raise recorded_rejection(row)
         if row["state"] == "creating":
             return self.complete_start(row, credential)
         return self.public_attempt(row, include_link=True)
 
     def public_attempt(self, row, *, include_link=False):
         result = {"uid": row["uid"], "state": row["state"]}
+        if row["state"] == "rejected":
+            result["error"] = recorded_rejection(row).error_document()
         if include_link and row["state"] == "pending" and instant(row["expires_at"]) > now():
             result["authorization_url"] = self.unseal(row["encrypted_url"], "url", row["uid"])
         if row["state"] == "approved" and row.get("selected"):
@@ -435,7 +484,7 @@ class ProviderService:
 
     def cancel(self, actor, identifier, request_uid):
         row, credential = self.attempt(actor, identifier, admitted=False, unexpired=False, cleanup=True)
-        if row["state"] == "cancelled":
+        if row["state"] in {"cancelled", "rejected"}:
             return self.public_attempt(row)
         if row["state"] == "creating" and not row["provider_reference"]:
             raise BankingError(
@@ -476,7 +525,7 @@ class ProviderService:
 
     def status(self, actor, identifier):
         row, credential = self.attempt(actor, identifier, unexpired=False)
-        if row["state"] in {"cancelled", "cancelling"}:
+        if row["state"] in {"cancelled", "cancelling", "rejected"}:
             return self.public_attempt(row)
         if instant(row["expires_at"]) <= now():
             if row["state"] == "creating" or not row["provider_reference"]:

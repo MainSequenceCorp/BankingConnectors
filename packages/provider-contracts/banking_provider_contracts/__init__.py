@@ -7,10 +7,19 @@ from typing import Literal, Protocol
 ProviderMode = Literal["sandbox", "live"]
 
 
+@dataclass(frozen=True)
+class ProviderFailure:
+    http_status: int | None
+    code: str | None = None
+    request_id: str | None = None
+    confirmed_rejection: bool = False
+
+
 class ProviderError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(self, status: int, code: str, message: str, *, failure: ProviderFailure | None = None):
         super().__init__(message)
         self.status, self.code = status, code
+        self.failure = failure
 
 
 @dataclass(frozen=True)

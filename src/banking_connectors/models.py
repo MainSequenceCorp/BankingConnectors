@@ -168,6 +168,20 @@ class ProviderAuthorizationAttempt(Private, PlatformManagedMetaTable, Base):
     encrypted_url: Mapped[str | None] = col("Encrypted authorization link", String(8192))
     expires_at: Mapped[datetime] = col("Local authorization deadline", DateTime(timezone=True))
     state: Mapped[str] = col("Authorization lifecycle state", String(16))
+    provider_failure: Mapped[dict | None] = mapped_column(
+        JSON,
+        info={
+            "label": "Provider failure",
+            "description": "Latest bank authorization failure with the sanitized provider code and request identifier.",
+        },
+    )
+    start_lease_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        info={
+            "label": "Authorization request lease expiry",
+            "description": "UTC deadline until another request may resume the same bank authorization.",
+        },
+    )
     selected: Mapped[dict | None] = col("Approved account, expiry and connector source", JSON())
 
 

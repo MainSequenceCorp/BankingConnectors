@@ -60,12 +60,12 @@ wheels = [
 
 [[package]]
 name = "banking-provider-contracts"
-version = "1.1.0"
+version = "1.2.0"
 source = { directory = "packages/provider-contracts" }
 
 [[package]]
 name = "banking-provider-distyra"
-version = "0.2.0"
+version = "0.2.1"
 source = { directory = "providers/distyra" }
 dependencies = [
     { name = "banking-provider-contracts" },
@@ -74,7 +74,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "banking-provider-contracts", specifier = ">=1.1,<2" },
+    { name = "banking-provider-contracts", specifier = ">=1.2,<2" },
     { name = "httpx", specifier = ">=0.27,<1" },
 ]
 

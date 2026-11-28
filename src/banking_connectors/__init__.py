@@ -7,8 +7,8 @@ from pathlib import Path
 _vendor = Path(__file__).resolve().parents[2] / "vendor"
 for _module, _version in (
     ("erp_connector_base", "0.1.7"),
-    ("banking_provider_contracts", "1.1.0"),
-    ("banking_provider_distyra", "0.2.0"),
+    ("banking_provider_contracts", "1.2.0"),
+    ("banking_provider_distyra", "0.2.1"),
 ):
     if find_spec(_module) is None:
         _wheel = _vendor / f"{_module}-{_version}-py3-none-any.whl"

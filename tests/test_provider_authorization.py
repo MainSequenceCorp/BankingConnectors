@@ -7,9 +7,11 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from banking_provider_contracts import Account, Authorization, Consent
+import httpx
+from banking_provider_contracts import Account, Authorization, Consent, ProviderError, ProviderFailure
+from banking_provider_distyra import Distyra
 from metatables.compiled_sql.v1 import GuardedStatement
-from sqlalchemy import create_engine, insert, select
+from sqlalchemy import create_engine, insert, select, update
 
 from src.banking_connectors.contracts import BINDING, ConnectionInput
 from src.banking_connectors.models import (
@@ -175,6 +177,33 @@ class AuthorizationRecoveryTests(TestCase):
         }])
 
 
+class DistyraFailureTests(TestCase):
+    def test_rejection_keeps_the_provider_code_and_header_request_id(self):
+        response = httpx.Response(402, json={
+            "error": "insufficient_credit", "request_id": "req_body", "detail": "private diagnostics",
+        }, headers={"X-Request-Id": "req_header"})
+        with httpx.Client(base_url=Distyra.origin, transport=httpx.MockTransport(lambda _: response)) as client:
+            adapter = Distyra("sk_test_fixture", client=client)
+            with self.assertRaises(ProviderError) as blocked:
+                adapter.start("AT", "fixture-bank", str(uuid4()))
+            with self.assertRaises(ProviderError) as read_blocked:
+                adapter.accounts(str(uuid4()))
+
+        self.assertEqual(blocked.exception.code, "provider_billing")
+        self.assertEqual(blocked.exception.failure, ProviderFailure(402, "insufficient_credit", "req_header", True))
+        self.assertNotIn("private diagnostics", str(blocked.exception))
+        self.assertFalse(read_blocked.exception.failure.confirmed_rejection)
+
+    def test_in_flight_reply_preserves_body_id_and_stays_uncertain(self):
+        response = httpx.Response(409, json={
+            "error": "idempotency_key_in_flight", "request_id": "req_in_flight",
+        })
+        with httpx.Client(base_url=Distyra.origin, transport=httpx.MockTransport(lambda _: response)) as client:
+            with self.assertRaises(ProviderError) as busy:
+                Distyra("sk_test_fixture", client=client).start("AT", "fixture-bank", str(uuid4()))
+        self.assertEqual(busy.exception.failure, ProviderFailure(409, "idempotency_key_in_flight", "req_in_flight"))
+
+
 class ExpiredSetupTests(TestCase):
     def setUp(self):
         self.now = datetime(2026, 11, 23, 19, 22, tzinfo=UTC)
@@ -252,6 +281,63 @@ class ExpiredSetupTests(TestCase):
             return self.consent
         self.assertEqual(method, "accounts")
         return [self.account]
+
+    def unstarted_attempt(self):
+        attempt = ProviderAuthorizationAttempt
+        self.write([update(attempt).where(attempt.uid == self.attempt_uid).values(
+            state="creating", provider_reference=None, encrypted_url=None,
+            expires_at=self.now + timedelta(minutes=10),
+        )])
+        return self.one(select(attempt.__table__).where(attempt.uid == self.attempt_uid))
+
+    def test_rejected_attempt_is_recorded_and_replays_without_contacting_provider(self):
+        attempt = self.unstarted_attempt()
+        self.provider.side_effect = BankingError(
+            409, "provider_billing", "Billing declined",
+            provider_failure=ProviderFailure(402, "insufficient_credit", "req_fixture", True),
+        )
+        with self.assertRaises(BankingError) as first:
+            self.service.resume(self.actor, self.attempt_uid)
+
+        self.assertIsNone(self.service.pending(self.actor, self.company))
+        response = self.service.status(self.actor, self.attempt_uid)
+        self.assertEqual(response["state"], "rejected")
+        self.assertEqual(response["error"], {
+            "code": "provider_billing", "message": "Billing declined",
+            "provider_code": "insufficient_credit", "provider_request_id": "req_fixture",
+            "authorization_outcome": "rejected",
+        })
+        stored = self.one(select(ProviderAuthorizationAttempt.__table__))
+        self.assertIsNone(stored["start_lease_until"])
+        self.assertIsNone(stored["provider_reference"])
+        self.assertEqual(stored["provider_failure"]["provider"]["http_status"], 402)
+
+        command = SimpleNamespace(operating_company_uid=self.company, request_uid=attempt["request_uid"],
+                                  country="AT", bank="fixture-bank")
+        with self.assertRaises(BankingError) as replay:
+            self.service.start(self.actor, command)
+        self.assertEqual(replay.exception.error_document(), first.exception.error_document())
+        self.provider.assert_called_once()
+
+    def test_ambiguous_reply_is_recoverable_with_the_same_provider_request_key(self):
+        attempt = self.unstarted_attempt()
+        self.service.factory.authorization_hosts = ("bank.example",)
+        self.provider.side_effect = [
+            BankingError(502, "provider_rejected", "Request outcome unknown",
+                         provider_failure=ProviderFailure(503, "idempotency_unavailable", "req_uncertain")),
+            Authorization(str(uuid4()), "https://bank.example/approved"),
+        ]
+        with self.assertRaises(BankingError) as rejected:
+            self.service.resume(self.actor, self.attempt_uid)
+        self.assertNotIn("authorization_outcome", rejected.exception.error_document())
+        self.assertEqual(self.service.pending(self.actor, self.company)["state"], "creating")
+        stored = self.one(select(ProviderAuthorizationAttempt.__table__))
+        self.assertIsNone(stored["start_lease_until"])
+        self.assertEqual(stored["provider_failure"]["provider"]["request_id"], "req_uncertain")
+
+        resumed = self.service.resume(self.actor, self.attempt_uid)
+        self.assertEqual(resumed["state"], "pending")
+        self.assertEqual([call.args[-1] for call in self.provider.call_args_list], [str(attempt["request_uid"])] * 2)
 
     def test_active_consent_survives_expired_setup_through_connection(self):
         recovered = self.service.pending(self.actor, self.company)

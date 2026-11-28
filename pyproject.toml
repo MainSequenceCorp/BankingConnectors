@@ -8,8 +8,8 @@ version = "0.1.0"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-  "banking-provider-contracts==1.1.0",
-  "banking-provider-distyra==0.2.0",
+  "banking-provider-contracts==1.2.0",
+  "banking-provider-distyra==0.2.1",
   "erp-connector-base==0.1.7",
   "fastapi>=0.110,<1",
   "mainsequence==9.0.47.dev112",

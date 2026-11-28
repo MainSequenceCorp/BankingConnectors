@@ -173,9 +173,7 @@ def create_app(*, local=False):
 
     @application.exception_handler(BankingError)
     async def error(_request, exc):
-        return JSONResponse(
-            {"error": {"code": exc.code, "message": exc.message}}, status_code=exc.status
-        )
+        return JSONResponse({"error": exc.error_document()}, status_code=exc.status)
 
     @application.exception_handler(RequestValidationError)
     async def invalid(_request, _exc):

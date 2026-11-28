@@ -236,6 +236,9 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
         } else {
           setPopupBlocked(true);
         }
+      } catch (error) {
+        if (error instanceof BankingRequestError && error.authorizationRejected) clearAttempt();
+        throw error;
       } finally {
         openingTab.current?.close();
         openingTab.current = null;

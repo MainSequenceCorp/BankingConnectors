@@ -68,7 +68,7 @@ The local `jobs/register_connector.py` publishes the verified Banking configurat
 The connector installs the Distyra provider and its shared interface with
 `uv sync --locked` from this checkout.
 
-Apply Banking migrations through revision `0004` with the connector migration command above after
+Apply Banking migrations through revision `0006` with the connector migration command above after
 verifying the local MetaTables DataSource. The ERP API applies Finance revision
 `0004` through its existing migration provider.
 

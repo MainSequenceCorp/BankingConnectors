@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import httpx
+from banking_provider_contracts import ProviderFailure
 from erp_connector_base.migrations import require_local_source as require_local
 from erp_connector_base.registration import erp_release
 from metatables import MetaTable, configure_local_client, get_runtime_status
@@ -45,9 +46,22 @@ BANK_LINK_ERRORS = {
 
 
 class BankingError(Exception):
-    def __init__(self, status, code, message):
+    def __init__(self, status, code, message, *, provider_failure: ProviderFailure | None = None):
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
+        self.provider_failure = provider_failure
+
+    def error_document(self):
+        error = {"code": self.code, "message": self.message}
+        failure = self.provider_failure
+        if failure:
+            if failure.code:
+                error["provider_code"] = failure.code
+            if failure.request_id:
+                error["provider_request_id"] = failure.request_id
+            if failure.confirmed_rejection:
+                error["authorization_outcome"] = "rejected"
+        return error
 
 
 def uuid(value):

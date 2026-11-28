@@ -168,7 +168,11 @@ async function openConfiguration(browser, hostOrigin, siteOrigin, online, viewpo
         if (delayAuthorization) await authorizationGate.promise;
         if (authorizationBillingFailure) return route.fulfill({
           status: 409,
-          json: { error: { code: "provider_billing", message: "The bank data service declined this operation for billing" } },
+          json: { error: {
+            code: "provider_billing", message: "The bank data service declined this operation for billing",
+            provider_code: "insufficient_credit", provider_request_id: "req_fixture",
+            authorization_outcome: "rejected",
+          } },
         });
         currentAttempt = pendingAttempt;
         return route.fulfill({ status: 201, json: pendingAttempt });
@@ -522,19 +526,27 @@ async function verifyBlockedPopup({ page, frame, requests, cancellationRequests,
   if (!bankTab.isClosed()) await bankTab.close();
 }
 
-async function verifyAuthorizationBillingFailure({ frame, requests, releaseAuthorization }) {
+async function verifyAuthorizationBillingFailure({ page, frame, requests, releaseAuthorization }) {
   await exercise(frame);
   await pick(frame, "Business bank", "Erste Bank");
-  await frame.getByRole("button", { name: "Connect", exact: true }).click();
+  const connect = frame.getByRole("button", { name: "Connect", exact: true });
+  await connect.click();
   const waiting = frame.getByText("Waiting for the bank approval page…", { exact: true });
   await waiting.waitFor();
   releaseAuthorization();
-  const alert = frame.getByRole("alert").filter({ hasText: "Distyra declined the request for billing." });
+  const alert = frame.getByRole("alert").filter({ hasText: "Distyra’s prepaid balance is too low" });
   await alert.waitFor();
   assert.equal(await alert.getByRole("link", { name: "Open Distyra portal" }).getAttribute("href"), "https://portal.distyra.com/signin");
   assert.equal(await alert.getByRole("button", { name: "Reload" }).count(), 0);
   assert.equal(await waiting.count(), 0);
   assert.equal(requests.length, 1);
+  const [first] = requests;
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname.endsWith(authorizationPath) && response.request().method() === "POST"),
+    connect.click(),
+  ]);
+  assert.equal(requests.length, 2);
+  assert.notEqual(requests[1].request_uid, first.request_uid);
 }
 
 async function verifyRecoveredApproval({ page, frame, requests, resumeRequests, cancellationRequests, linkRequests, statusChecks }) {

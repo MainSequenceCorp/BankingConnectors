@@ -97,6 +97,7 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
     if (!response.ok) {
       const error = await response.json().catch(() => null);
       const code = error?.error?.code;
+      const authorizationRejected = error?.error?.authorization_outcome === "rejected";
       if (path === "/configuration/" && response.status === 403 && code === "erp_admission") {
         throw new Error("Banking is unavailable for this ERP session.");
       }
@@ -107,9 +108,17 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
         throw new BankingRequestError("Couldn’t connect this account. Try again.", response.status);
       }
       if (code === "provider_billing") {
-        throw new BankingRequestError("Distyra declined the request for billing. Check Billing in the Distyra portal.", response.status, code);
+        const message = error?.error?.provider_code === "insufficient_credit"
+          ? "Distyra’s prepaid balance is too low to start a new bank connection."
+          : "Distyra declined the request for billing. Check Billing in the Distyra portal.";
+        throw new BankingRequestError(
+          message, response.status, code, authorizationRejected,
+        );
       }
-      throw new BankingRequestError(error?.error?.message ?? error?.detail ?? "Banking configuration is unavailable.", response.status);
+      throw new BankingRequestError(
+        error?.error?.message ?? error?.detail ?? "Banking configuration is unavailable.",
+        response.status, code, authorizationRejected,
+      );
     }
     const result = await response.json();
     return result as T;
