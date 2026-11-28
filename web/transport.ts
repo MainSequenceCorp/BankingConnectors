@@ -9,6 +9,20 @@ export class BankingRequestError extends Error {
   }
 }
 
+const startupReads = new Set(["/api/connector/v1/configuration/", "/api/connector/v1/connections/"]);
+const startupRetry = { maxAttempts: 5, baseDelayMs: 3000, maxDelayMs: 8000 };
+
 export function requestFrom(client: StaticSiteIframeClient) {
-  return connectorRequest(client, import.meta.env.VITE_CONNECTOR_FASTAPI_RELEASE_UID, import.meta.env.DEV);
+  const resourceReleaseUid = import.meta.env.VITE_CONNECTOR_FASTAPI_RELEASE_UID;
+  const development = import.meta.env.DEV;
+  const request = connectorRequest(client, resourceReleaseUid, development);
+  if (development && window.parent === window.top) return request;
+
+  return (path: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (method.toUpperCase() === "GET" && startupReads.has(path.split("?", 1)[0])) {
+      return client.fetchFastApi({ resourceReleaseUid, path, retry: startupRetry }, init);
+    }
+    return request(path, init);
+  };
 }
