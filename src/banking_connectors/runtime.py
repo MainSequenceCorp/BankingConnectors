@@ -29,6 +29,7 @@ FENCE_PATH = "/api/finance/v1/intake/grant-fences/"
 BANK_ACCOUNT_OPTIONS_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-options/"
 BANK_ACCOUNT_LINK_PATH = f"/api/erp/v1/integrations/{BINDING}/bank-account-link/"
 ADMISSION_PATH = f"/api/erp/v1/integrations/{BINDING}/admission/"
+ERP_SETUP_TIMEOUT_SECONDS = 25
 INACTIVE_WORKFLOW_ERRORS = {
     "integration_not_found": "Banking is still registering with ERP.",
     "integration_disabled": "Banking is switched off in ERP.",
@@ -234,6 +235,7 @@ class ERP:
         data = self.post(
             ADMISSION_PATH,
             {"actor_uid": str(actor), **({"operation": "configure"} if configure else {})},
+            timeout=ERP_SETUP_TIMEOUT_SECONDS,
         )
         if (
             data.get("binding") != BINDING
@@ -264,7 +266,11 @@ class ERP:
         payload = {"actor_uid": str(actor), "page_index": page_index}
         if company_uid is not None:
             payload["operating_company_uid"] = str(company_uid)
-        return self.post(f"/api/erp/v1/integrations/{BINDING}/operating-companies/", payload, timeout=25)
+        return self.post(
+            f"/api/erp/v1/integrations/{BINDING}/operating-companies/",
+            payload,
+            timeout=ERP_SETUP_TIMEOUT_SECONDS,
+        )
 
     def deliver(self, actor, installation, generation, items):
         from fastapi.encoders import jsonable_encoder

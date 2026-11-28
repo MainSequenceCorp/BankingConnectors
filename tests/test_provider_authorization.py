@@ -55,6 +55,25 @@ class BankingConfigurationAccessTests(TestCase):
             self.assertFalse(ERP.acts_for_requester("/admission/", {"actor_uid": str(uuid4())}))
             self.assertFalse(ERP.acts_for_requester(FENCE_PATH, {"actor_uid": str(actor), "action": "close"}))
 
+    def test_hosted_admission_waits_for_erp_with_the_signed_requester(self):
+        actor, scope, installation = uuid4(), uuid4(), uuid4()
+        erp = ERP(SimpleNamespace(scope=scope, erp_release=uuid4(), local_origin=None))
+        peer = Mock()
+        peer.request.return_value.status_code = 200
+        peer.request.return_value.json.return_value = {
+            "binding": BINDING,
+            "environment_uid": str(scope),
+            "binding_generation": 1,
+            "installation_uid": str(installation),
+        }
+        with (
+            patch("src.banking_connectors.runtime.ResourceRelease.by_uid", return_value=peer),
+            patch("src.banking_connectors.runtime.User.get_logged_user", return_value=SimpleNamespace(uid=actor)),
+        ):
+            self.assertEqual(erp.admit(actor, configure=True), (installation, 1))
+        self.assertEqual(peer.request.call_args.kwargs["timeout"], 25)
+        self.assertIs(peer.request.call_args.kwargs["act_for_requester"], True)
+
     def test_operating_company_lookup_preserves_the_requester_with_a_longer_timeout(self):
         actor = uuid4()
         erp = ERP(SimpleNamespace(erp_release=uuid4(), local_origin=None))
