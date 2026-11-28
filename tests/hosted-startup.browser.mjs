@@ -78,6 +78,7 @@ try {
   await page.clock.fastForward(3000);
   await banking.getByRole("button", { name: "Add bank", exact: true }).press("Enter");
   await banking.getByRole("heading", { name: "Find your bank", exact: true }).waitFor();
+  await banking.getByText(/Close Banking, then go to Settings → Operating companies and select New record/).waitFor();
   assert.ok(await page.evaluate(() => window.credentialRequests > 1));
   console.log("Hosted Banking recovered from runtime starting without a manual reload.");
 } finally {

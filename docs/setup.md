@@ -55,6 +55,6 @@ authorization uses a simulated account.
 
 ## If something goes wrong
 
-If the operating-company list is empty, add the company in
-**Business Directory → Operating companies**. If Banking shows a pending
+If the operating-company list is empty, close Banking, open
+**Settings → Operating companies**, and select **New record**. If Banking shows a pending
 disconnect, retry from the same account.

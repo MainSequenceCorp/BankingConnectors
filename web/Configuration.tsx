@@ -207,7 +207,7 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
                   ? <FormField label="Operating company" help="Choose the company that owns the bank account you are setting up." disabled={pending}>
                     <CompanyPicker companies={setup.companies} value={companyUid} onChange={setCompanyUid} />
                   </FormField>
-                  : <p>No operating companies are available. Add one in Business Directory to configure a new bank account.</p>}
+                  : <p>No operating companies are available. Close Banking, then go to <strong>Settings → Operating companies</strong> and select <strong>New record</strong>.</p>}
                 countries={bankCountries} connector={request} busy={pending} actionSize={actionSize} run={run} onConnected={connected} />}
             </ApplicationPageStack>
       </section>}
