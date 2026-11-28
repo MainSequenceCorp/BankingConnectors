@@ -4,7 +4,7 @@ import { connectorRequest } from "@dev-mainsequence/erp-connector-base/transport
 export type ConnectorRequest = <T>(path: string, data?: object, signal?: AbortSignal) => Promise<T>;
 
 export class BankingRequestError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message);
   }
 }

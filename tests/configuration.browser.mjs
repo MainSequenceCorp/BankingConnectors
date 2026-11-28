@@ -106,7 +106,8 @@ export function hostPage(siteOrigin, light) {
 
 async function openConfiguration(browser, hostOrigin, siteOrigin, online, viewport, {
   canConfigure = true, delayAuthorization = false, recoverApproval = false, resumeStaged = false, initialConnections = [],
-  financeAccounts = [financeAccount], linkedFinanceAccountUid = null, accounts = recoveredAttempt.accounts, failFirstLink = false,
+  financeAccounts = [financeAccount], linkedFinanceAccountUid = null, accounts = recoveredAttempt.accounts,
+  failFirstLink = false, authorizationBillingFailure = false,
 } = {}) {
   const mobile = viewport.width < 400;
   const context = await browser.newContext({ viewport, hasTouch: mobile, isMobile: mobile, timezoneId: "America/New_York" });
@@ -163,9 +164,13 @@ async function openConfiguration(browser, hostOrigin, siteOrigin, online, viewpo
             : connected ? null : currentAttempt;
           return route.fulfill({ json: { attempt } });
         }
-        currentAttempt = pendingAttempt;
         requests.push(request.postDataJSON());
         if (delayAuthorization) await authorizationGate.promise;
+        if (authorizationBillingFailure) return route.fulfill({
+          status: 409,
+          json: { error: { code: "provider_billing", message: "The bank data service declined this operation for billing" } },
+        });
+        currentAttempt = pendingAttempt;
         return route.fulfill({ status: 201, json: pendingAttempt });
       case attemptPath:
         statusChecks.push(bankAuthorized);
@@ -517,6 +522,21 @@ async function verifyBlockedPopup({ page, frame, requests, cancellationRequests,
   if (!bankTab.isClosed()) await bankTab.close();
 }
 
+async function verifyAuthorizationBillingFailure({ frame, requests, releaseAuthorization }) {
+  await exercise(frame);
+  await pick(frame, "Business bank", "Erste Bank");
+  await frame.getByRole("button", { name: "Connect", exact: true }).click();
+  const waiting = frame.getByText("Waiting for the bank approval page…", { exact: true });
+  await waiting.waitFor();
+  releaseAuthorization();
+  const alert = frame.getByRole("alert").filter({ hasText: "Distyra declined the request for billing." });
+  await alert.waitFor();
+  assert.equal(await alert.getByRole("link", { name: "Open Distyra portal" }).getAttribute("href"), "https://portal.distyra.com/signin");
+  assert.equal(await alert.getByRole("button", { name: "Reload" }).count(), 0);
+  assert.equal(await waiting.count(), 0);
+  assert.equal(requests.length, 1);
+}
+
 async function verifyRecoveredApproval({ page, frame, requests, resumeRequests, cancellationRequests, linkRequests, statusChecks }) {
   const panel = await openAddBank(frame);
   await pick(frame, "Operating company", "Northstar Austria");
@@ -684,6 +704,10 @@ async function main() {
       { resumeStaged: true, linkedFinanceAccountUid: financeAccount.uid },
     ));
     await verifyBlockedPopup(await openConfiguration(browser, hostOrigin, siteOrigin, true, { width: 1280, height: 900 }));
+    await verifyAuthorizationBillingFailure(await openConfiguration(
+      browser, hostOrigin, siteOrigin, true, { width: 1280, height: 900 },
+      { delayAuthorization: true, authorizationBillingFailure: true },
+    ));
     const unavailable = await openConfiguration(browser, hostOrigin, siteOrigin, false, { width: 375, height: 812 });
     await verifyUnavailable(unavailable);
     await verifyExistingConnectionWithoutSetupAccess(await openConfiguration(

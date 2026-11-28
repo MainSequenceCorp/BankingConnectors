@@ -49,7 +49,7 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   const [companyUid, setCompanyUid] = useState("");
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [screen, setScreen] = useState<"accounts" | "detail" | "add">("accounts");
-  const [failure, setFailure] = useState("");
+  const [failure, setFailure] = useState<Error | null>(null);
   const [pending, setPending] = useState(false);
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState("");
@@ -96,14 +96,18 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
     });
     if (!response.ok) {
       const error = await response.json().catch(() => null);
-      if (path === "/configuration/" && response.status === 403 && error?.error?.code === "erp_admission") {
+      const code = error?.error?.code;
+      if (path === "/configuration/" && response.status === 403 && code === "erp_admission") {
         throw new Error("Banking is unavailable for this ERP session.");
       }
-      if (["provider_unavailable", "provider_key_missing", "provider_key_invalid"].includes(error?.error?.code)) {
+      if (["provider_unavailable", "provider_key_missing", "provider_key_invalid"].includes(code)) {
         throw new Error("Online bank connections are unavailable in this environment.");
       }
-      if (error?.error?.code === "unmapped_account") {
+      if (code === "unmapped_account") {
         throw new BankingRequestError("Couldn’t connect this account. Try again.", response.status);
+      }
+      if (code === "provider_billing") {
+        throw new BankingRequestError("Distyra declined the request for billing. Check Billing in the Distyra portal.", response.status, code);
       }
       throw new BankingRequestError(error?.error?.message ?? error?.detail ?? "Banking configuration is unavailable.", response.status);
     }
@@ -139,9 +143,9 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
         }
         if (controller.signal.aborted) return;
         setCompanyUid(current => companies.some(company => company.uid === current) ? current : "");
-        setFailure(""); setSetup({ access, manifest, sources: sources.items, grants, companies });
+        setFailure(null); setSetup({ access, manifest, sources: sources.items, grants, companies });
       } catch (error) {
-        if (!controller.signal.aborted) { setSetup(undefined); setFailure(error instanceof Error ? error.message : "Configuration unavailable."); }
+        if (!controller.signal.aborted) { setSetup(undefined); setFailure(error instanceof Error ? error : new Error("Configuration unavailable.")); }
       }
     })();
     return () => controller.abort();
@@ -157,14 +161,17 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   }, [canConfigure, provider?.key, request]);
 
   async function run(action: () => Promise<void>) {
-    setPending(true); setFailure(""); setNotice("");
+    setPending(true); setFailure(null); setNotice("");
     try { await action(); setRevision(value => value + 1); }
-    catch (error) { setFailure(error instanceof Error ? error.message : "Banking request failed."); }
+    catch (error) { setFailure(error instanceof Error ? error : new Error("Banking request failed.")); }
     finally { setPending(false); }
   }
   return <ApplicationPageStack>
     {failure && <p role="alert" className="banking-actions">
-      {failure}<Button size={actionSize} variant="ghost" onClick={() => setRevision(value => value + 1)}>Reload</Button>
+      {failure.message}
+      {failure instanceof BankingRequestError && failure.code === "provider_billing"
+        ? <a href="https://portal.distyra.com/signin" target="_blank" rel="noreferrer noopener">Open Distyra portal</a>
+        : <Button size={actionSize} variant="ghost" onClick={() => setRevision(value => value + 1)}>Reload</Button>}
     </p>}
     {notice && <p role="status">{notice}</p>}
     {erpStatus && erpStatus !== "ready" && <p role="status" className="banking-actions">

@@ -64,6 +64,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
   const [lookup, setLookup] = useState<"loading" | "ready" | "failed">("loading");
   const [lookupRevision, setLookupRevision] = useState(0);
   const [popupBlocked, setPopupBlocked] = useState(false);
+  const [openingApproval, setOpeningApproval] = useState(false);
   const [approvalIssue, setApprovalIssue] = useState<ApprovalCheckIssue>();
   const [linkOptionsLoad, setLinkOptionsLoad] = useState<LinkOptionsLoad>();
   const [linkOptionsRevision, setLinkOptionsRevision] = useState(0);
@@ -196,6 +197,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
       return;
     }
     connecting.current = true;
+    setOpeningApproval(true);
     // Reserve the tab during the click so the browser preserves the user gesture.
     const popup = window.open("about:blank", "_blank");
     if (popup) {
@@ -238,6 +240,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
         openingTab.current?.close();
         openingTab.current = null;
         connecting.current = false;
+        setOpeningApproval(false);
       }
     });
   }
@@ -332,6 +335,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
     <ApplicationCard
       header={<><h2>{setupHeading}</h2><Badge variant="secondary">Read-only</Badge></>}
       footer={attempt || showConnect ? <div className="banking-actions">
+        {openingApproval && <span role="status">Waiting for the bank approval page…</span>}
         {showConnect && <Button size={actionSize} variant="primary" disabled={busy || (!attempt && (!bank || lookup === "loading"))}
           onClick={connect}>Connect</Button>}
         {attempt && <Button size={actionSize} variant="ghost" disabled={busy} onClick={() => void run(cancel)}>
