@@ -256,6 +256,90 @@ class ProviderCheckpoint(Private, PlatformManagedMetaTable, Base):
     booked_through: Mapped[date] = col("Complete window upper boundary", Date())
 
 
+
+class BankCharge(Private, PlatformManagedMetaTable, Base):
+    __tablename__ = "banking_connectors__bank_charge"
+    __metatable_identifier__ = "banking_connectors.bank_charge"
+    __metatable_description__ = "A booked debit tracked through Finance registration and Banking vendor review."
+    __table_args__ = (
+        UniqueConstraint("source_uid", "identity_kind", "identity_key"),
+        UniqueConstraint("movement_uid"),
+        Index("ix_banking_charge_queue", "environment_uid", "owner_uid", "source_uid", "state", "booking_date"),
+    )
+
+    environment_uid: Mapped[UUID] = col("ERP Environment", Uuid())
+    installation_uid: Mapped[UUID] = col("ERP Banking installation", Uuid())
+    source_uid: Mapped[UUID] = col("Approved bank account", Uuid(), ForeignKey(SourceAccount.uid))
+    company_uid: Mapped[UUID] = col("ERP operating company", Uuid())
+    owner_uid: Mapped[UUID] = col("Verified account owner", Uuid())
+    identity_kind: Mapped[str] = col("Stable provider or provisional identity", String(24))
+    identity_key: Mapped[str] = col("Scoped source identity digest", String(64))
+    evidence_sha256: Mapped[str] = col("Normalized transaction digest", String(64))
+    booking_date: Mapped[date] = col("Bank booking date", Date())
+    signed_amount: Mapped[str] = col("Exact booked debit", String(40))
+    currency_code: Mapped[str] = col("Booking currency", String(3))
+    merchant_descriptor: Mapped[str] = col("Merchant text printed by the bank", String(250))
+    evidence: Mapped[dict] = col("Normalized Finance evidence and source provenance", JSON())
+    changed_evidence: Mapped[dict | None] = col("Latest conflicting observation", JSON(none_as_null=True))
+    movement_uid: Mapped[UUID | None] = col("Canonical Finance movement", Uuid())
+    movement_version: Mapped[int | None] = col("Latest Finance movement version", Integer())
+    merged_into_uid: Mapped[UUID | None] = col("Canonical Banking charge after a confirmed duplicate", Uuid())
+    payment_uid: Mapped[UUID | None] = col("Linked Finance vendor payment", Uuid())
+    remaining: Mapped[str | None] = col("Confirmed unallocated payment balance", String(40))
+    state: Mapped[str] = col("Banking review status", String(24))
+    version: Mapped[int] = col("Charge decision version", Integer())
+    pending: Mapped[dict | None] = col("Immutable Finance request awaiting a definitive result", JSON(none_as_null=True))
+    lease_until: Mapped[datetime | None] = col("Current processing lease expiry", DateTime(timezone=True))
+    retry_at: Mapped[datetime | None] = col("Earliest scheduled recheck", DateTime(timezone=True))
+
+
+class MerchantAlias(Private, PlatformManagedMetaTable, Base):
+    __tablename__ = "banking_connectors__merchant_alias"
+    __metatable_identifier__ = "banking_connectors.merchant_alias"
+    __metatable_description__ = "A confirmed supplier identity for a normalized bank descriptor in one company and feed."
+    __table_args__ = (
+        UniqueConstraint("environment_uid", "installation_uid", "company_uid", "feed", "descriptor"),
+    )
+
+    environment_uid: Mapped[UUID] = col("ERP Environment", Uuid())
+    installation_uid: Mapped[UUID] = col("ERP Banking installation", Uuid())
+    company_uid: Mapped[UUID] = col("ERP operating company", Uuid())
+    feed: Mapped[str] = col("Provider and adapter identity", String(180))
+    descriptor: Mapped[str] = col("Normalized merchant descriptor", String(250))
+    example: Mapped[str] = col("Original example descriptor", String(250))
+    party_uid: Mapped[UUID] = col("Confirmed ERP vendor Party", Uuid())
+    party_label: Mapped[str] = col("Vendor label at confirmation", String(511))
+    actor_uid: Mapped[UUID] = col("Verifying person", Uuid())
+    confirmed_at: Mapped[datetime] = col("Last confirmation time", DateTime(timezone=True))
+    version: Mapped[int] = col("Alias decision version", Integer())
+
+
+class ChargeReview(Private, PlatformManagedMetaTable, Base):
+    __tablename__ = "banking_connectors__charge_review"
+    __metatable_identifier__ = "banking_connectors.charge_review"
+    __metatable_description__ = "Current vendor-charge question, Finance candidates and reviewed decisions."
+    __table_args__ = (UniqueConstraint("charge_uid"),)
+
+    charge_uid: Mapped[UUID] = col("Reviewed booked debit", Uuid(), ForeignKey(BankCharge.uid))
+    version: Mapped[int] = col("Charge version behind the review", Integer())
+    context: Mapped[dict] = col("Current question, supplier and Finance candidate snapshot", JSON())
+    history: Mapped[list] = col("Confirmed Banking decisions and Finance outcomes", JSON())
+
+
+class ChargeEnrollment(Private, PlatformManagedMetaTable, Base):
+    __tablename__ = "banking_connectors__charge_enrollment"
+    __metatable_identifier__ = "banking_connectors.charge_enrollment"
+    __metatable_description__ = "The owner's vendor reconciliation choice on one exact bank consent."
+    __table_args__ = (UniqueConstraint("connection_uid", "generation", "binding_generation"),)
+
+    connection_uid: Mapped[UUID] = col("Verified source authorization", Uuid(), ForeignKey(SourceConnection.uid))
+    generation: Mapped[int] = col("Provider grant generation", Integer())
+    binding_generation: Mapped[int] = col("ERP binding generation", Integer())
+    mode: Mapped[str] = col("Off, manual, scheduled registration or automatic exact settlement", String(16))
+    mapping_version: Mapped[int] = col("Current Finance account mapping version", Integer())
+    changed_at: Mapped[datetime] = col("Latest owner confirmation", DateTime(timezone=True))
+
+
 MODELS = (
     *MODELS,
     ProviderCredential,
@@ -264,4 +348,8 @@ MODELS = (
     ProviderRun,
     ProviderObservation,
     ProviderCheckpoint,
+    BankCharge,
+    MerchantAlias,
+    ChargeReview,
+    ChargeEnrollment,
 )

@@ -33,3 +33,31 @@
 .banking-facts dt { color: var(--muted-foreground); }
 .banking-facts dd { margin: 0; overflow-wrap: anywhere; }
 .banking-disconnect { border-block-start: 1px solid var(--border); padding-block-start: var(--application-card-header-gap); }
+
+.banking-workspace[hidden] {
+  display: none;
+}
+
+.banking-review-search,
+.banking-bill-choice {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--cc-space-3, 0.75rem);
+  align-items: end;
+}
+
+.banking-bill-choice {
+  grid-template-columns: minmax(0, 1fr) minmax(10rem, 16rem);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 40rem) {
+  .banking-review-search,
+  .banking-bill-choice {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .banking-review-search button {
+    justify-self: start;
+  }
+}

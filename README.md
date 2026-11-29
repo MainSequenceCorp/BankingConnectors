@@ -68,9 +68,9 @@ The local `jobs/register_connector.py` publishes the verified Banking configurat
 The connector installs the Distyra provider and its shared interface with
 `uv sync --locked` from this checkout.
 
-Apply Banking migrations through revision `0006` with the connector migration command above after
-verifying the local MetaTables DataSource. The ERP API applies Finance revision
-`0004` through its existing migration provider.
+Apply Banking migrations through revision `0007` with the connector migration command above after
+verifying the local MetaTables DataSource. Finance uses its existing migration provider. Vendor reconciliation requires the
+`erp.finance.bank-charges@v1` contract from [ERP API #7](https://github.com/MainSequenceCorp/MainSequenceERPAPI/issues/7).
 
 Give the Banking API a Distyra Connect credential with `connect:read` and
 `connect:write`. Set `DYSTRA_API_KEY` in the server process or point
@@ -104,3 +104,20 @@ fixture. Set `ERP_BANKING_CONNECTOR_PROJECT` to this checkout when running it
 from the ERP API checkout.
 
 [Distyra module ADR](docs/adr/0002-distyra-connect-provider.md) · [Scheduled bank transaction sync ADR](docs/adr/0003-scheduled-bank-transaction-sync.md)
+
+## Verify vendor reconciliation locally
+
+From this checkout, run the local Finance integration fixture using the Finance
+checkout's Python environment. This reuses its verified MetaTables SQLite
+catalog, applies both repositories' migrations, and starts loopback ERP,
+Banking, and Distyra fixture processes. Install the Banking site dependencies
+and make Playwright and Chromium available to Node before running it.
+
+```sh
+/path/to/MainSequenceERPAPI/.venv/bin/python tests/run_reconciliation_local.py /path/to/MainSequenceERPAPI
+```
+
+The embedded browser checks enrollment, repeated pulls, vendor confirmation,
+a bill posted after the charge, partial and completed allocation, and the
+completed queue on a touch viewport. The Finance fixture also verifies that
+closing the grant stops further actions.

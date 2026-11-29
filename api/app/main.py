@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from mainsequence.client import User
 from mainsequence.client.exceptions import BadRequestError
 from mainsequence.server.fastapi import install_request_identity
+from src.banking_connectors.charges import Charges
 from src.banking_connectors.connector_base import connector_manifest as build_manifest
 from src.banking_connectors.contracts import (
     BINDING,
@@ -48,6 +49,7 @@ from src.banking_connectors.scheduled_reads import (
 )
 from src.banking_connectors.service import Service
 
+from .charge_routes import router as charge_routes
 from .provider_routes import router as provider_routes
 
 ROOT = "/api/connector/v1"
@@ -97,7 +99,8 @@ def create_app(*, local=False):
         while True:
             await asyncio.sleep(15)
             try:
-                if await asyncio.to_thread(lambda: due_accounts(current(), limit=1)):
+                if await asyncio.to_thread(lambda: due_accounts(current(), limit=1)
+                                           or current().store.one(Charges(current()).scheduled_query())):
                     child = await asyncio.create_subprocess_exec(
                         sys.executable, "-m", "jobs.transaction_sync", "--local",
                     )
@@ -340,12 +343,15 @@ def create_app(*, local=False):
             provider = claim["context"].get("provider")
             evidence = provider_for(provider).redeem(actor, claim) if provider else service.redeem(
                 actor, RedeemInput(binding=BINDING, actor_uid=actor, claim_token=token, purpose=purpose), claim=claim)
+            if provider and Charges(service).protects(evidence):
+                raise BankingError(409, "charge_review_required", "Open this booked debit in Banking Reconciliation.")
             if items and evidence != items[0]["evidence"]:
                 raise BankingError(409, "stale_review", "The selected booking has changed")
             items.append({"purpose": purpose, "reference": str(command.reference), "evidence": evidence})
         return service.erp.deliver(actor, installation, generation, items)
 
     application.include_router(provider_routes(ROOT, provider_for, identify))
+    application.include_router(charge_routes(ROOT, current, identify, provider_for))
     if not local:
         install_request_identity(application)
     return application

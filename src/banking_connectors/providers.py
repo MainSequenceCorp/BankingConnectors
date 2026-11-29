@@ -20,6 +20,7 @@ from banking_provider_contracts import BankAdapterV1, ProviderError, ProviderFai
 from pydantic import ValidationError
 from sqlalchemy import case, delete, insert, select, update
 
+from .charges import Charges, registration_evidence
 from .contracts import BINDING, ConnectionInput, Transaction
 from .models import (
     ProviderAuthorizationAttempt as Attempt,
@@ -864,6 +865,7 @@ class ProviderService:
             self.active(actor, connection_uid)
             if scheduled:
                 check_schedule()
+            Charges(self.base).enqueue(connection, source, run_uid, lease)
             checkpoint = self.store.one(
                 select(Checkpoint.__table__).where(Checkpoint.grant_uid == grant_uid)
             )
@@ -1056,7 +1058,8 @@ class ProviderService:
                            "end": instant(row["window_end"]).isoformat()} for row in rows]}
 
     def preview(self, actor, connection, identifier, cursor, limit):
-        _, context, _, _ = self.run(actor, connection, identifier)
+        source, context, _, _ = self.run(actor, connection, identifier)
+        charges = Charges(self.base)
         position = 0
         if cursor:
             claim = self.base.unseal(actor, "cursor", cursor)
@@ -1081,6 +1084,7 @@ class ProviderService:
                     "row_locator": row["position"],
                     "diagnostic": data.get("diagnostic"),
                     **(data.get("transaction") or {}),
+                    **(charges.preview_status(actor, source, row) or {}),
                     "claim_token": self.base.token(
                         actor, "resolve", context, row["position"], row["evidence_sha256"]
                     )
@@ -1100,20 +1104,24 @@ class ProviderService:
             else None,
         }
 
+    def check_consent(self, attempt, credential):
+        consent = self.consent(attempt, credential)
+        if self.consent_state(consent) != "active":
+            raise BankingError(409, "provider_consent", "Renew the bank account consent")
+
+    def verify_charge_consent(self, actor, connection, source):
+        grant = self.base.provider_grant(connection)
+        if not grant or grant["revoked"] or source["adapter_key"] != self.factory.adapter_key:
+            raise BankingError(409, "provider_consent", "Renew the bank account consent")
+        attempt, credential = self.attempt(actor, uuid(grant["attempt_uid"]), admitted=False, unexpired=False)
+        self.check_consent(attempt, credential)
+
     def redeem(self, actor, claim):
         context = claim["context"]
         source, current, attempt, credential = self.run(
             actor, uuid(context["connection_uid"]), uuid(context["run_uid"])
         )
-        consent = self.call(
-            credential,
-            "consent",
-            attempt["provider_reference"],
-            attempt["country"],
-            attempt["bank"],
-        )
-        if consent.status != "active" or consent.expires_at is None or consent.expires_at <= now():
-            raise BankingError(409, "provider_consent", "Renew the bank account consent")
+        self.check_consent(attempt, credential)
         row = self.store.one(
             select(Observation.__table__).where(
                 Observation.run_uid == uuid(context["run_uid"]),
@@ -1127,22 +1135,4 @@ class ProviderService:
             or row["evidence_sha256"] != claim["evidence_sha256"]
         ):
             raise BankingError(409, "stale_review", "Bank review is invalid or expired")
-        transaction = row["payload"]["transaction"]
-        return {
-            **{
-                key: context[key]
-                for key in (
-                    "connection_uid",
-                    "generation",
-                    "binding_generation",
-                    "installation_uid",
-                )
-            },
-            "actor_uid": str(actor),
-            "source_account_uid": str(source["uid"]),
-            "operating_company_uid": str(source["company_uid"]),
-            "adapter_key": self.factory.adapter_key,
-            "source_identity": {"kind": "provider_transaction", "digest": row["identity"]},
-            "evidence_sha256": digest(transaction),
-            "transaction": transaction,
-        }
+        return registration_evidence({**context, "uid": context["connection_uid"], "actor_uid": actor}, source, row)
