@@ -31,3 +31,16 @@ export function requestFrom(client: StaticSiteIframeClient) {
     return request(path, init);
   };
 }
+
+export async function openBankPage(client: StaticSiteIframeClient, url: string, signal: AbortSignal) {
+    const response = await client.sendPlatformRequest(new Request(
+        new URL("/api/v1/command-center/embedded-static-sites/open-external/", window.location.origin),
+        {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url }),
+            signal,
+        },
+    ));
+    return response.status === 204;
+}

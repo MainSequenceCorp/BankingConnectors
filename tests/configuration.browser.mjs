@@ -54,6 +54,7 @@ const connection = {
 };
 const authorizationPath = "/banking/providers/distyra/authorizations/";
 const attemptPath = authorizationPath + "fixture-consent/";
+const apiReleaseUid = "7bb2f7cb-4be5-4469-a9a8-3e84b75367b8";
 const bankAuthorizationUrl = "https://bank.example.test/authorize";
 const pendingAttempt = { uid: "fixture-consent", state: "pending", authorization_url: bankAuthorizationUrl };
 const recoveredAttempt = {
@@ -84,30 +85,65 @@ const booking = {
   commit_claim_token: "private-fixture-commit-claim",
 };
 
-export function hostPage(siteOrigin, light) {
+export function hostPage(siteOrigin, light, nested = false) {
+  const channel = "mainsequence.connector";
   const initialization = buildStaticSiteIframeInitializeMessage({
-    channel: "mainsequence.connector",
+    channel,
     context: { themeId: light ? quartzLightTheme.id : mainSequenceTheme.id, themeMode: light ? "light" : "dark", userUid: "fixture-user" },
   });
+  const connectorFrame = `<iframe title="Banking configuration" src="${siteOrigin}"
+    sandbox="allow-forms allow-same-origin allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>`;
+  const frame = nested
+    ? `<iframe title="ERP" sandbox="allow-forms allow-same-origin allow-scripts"
+        srcdoc="${connectorFrame.replaceAll('"', '&quot;')}"></iframe>`
+    : connectorFrame;
   return `<!doctype html>
       <meta name="viewport" content="width=device-width, initial-scale=1">
       <style>body{margin:0}iframe{display:block;width:100%;height:100dvh;border:0}</style>
+      <dialog aria-label="Open external link">
+        <button type="button" id="cancel">Cancel</button>
+        <button type="button" id="open">Open in new tab</button>
+      </dialog>
       <script>
         addEventListener("message", event => {
-          const child = document.querySelector("iframe").contentWindow;
-          if (event.origin === ${JSON.stringify(siteOrigin)} && event.source === child && event.data?.type === "ready") {
-            child.postMessage(${JSON.stringify(initialization)}, event.origin);
+          const frame = document.querySelector("iframe").contentWindow;
+          const child = ${nested} ? frame.frames[0] : frame;
+          const { type, payload } = event.data ?? {};
+          if (event.origin !== ${JSON.stringify(siteOrigin)} || event.source !== child) return;
+          const send = (type, payload) => child.postMessage({ channel: ${JSON.stringify(channel)}, version: 1, type, payload }, event.origin);
+          if (type === "ready") child.postMessage(${JSON.stringify(initialization)}, event.origin);
+          if (type === "fastapi-credential-request") {
+            send("fastapi-credential-response", {
+              requestId: payload.requestId, resourceReleaseUid: ${JSON.stringify(apiReleaseUid)},
+              rpcUrl: ${JSON.stringify(siteOrigin)}, token: "test-credential",
+              expiresAt: new Date(Date.now() + 120000).toISOString(),
+            });
+          }
+          if (type === "platform-request" && payload.method === "POST" &&
+              payload.path === "/api/v1/command-center/embedded-static-sites/open-external/") {
+            const { url } = JSON.parse(payload.body);
+            if (url !== ${JSON.stringify(bankAuthorizationUrl)}) throw new Error("Unexpected bank destination");
+            const dialog = document.querySelector("dialog");
+            const finish = status => {
+              dialog.close();
+              send("platform-response", { requestId: payload.requestId, status, headers: {}, body: "", bodyEncoding: "text" });
+            };
+            document.getElementById("cancel").onclick = () => finish(409);
+            document.getElementById("open").onclick = () => {
+              window.open(url, "_blank", "noopener,noreferrer");
+              finish(204);
+            };
+            dialog.showModal();
           }
         });
       </script>
-      <iframe title="Banking configuration" src="${siteOrigin}"
-        sandbox="allow-forms allow-same-origin allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>`;
+      ${frame}`;
 }
 
 async function openConfiguration(browser, hostOrigin, siteOrigin, online, viewport, {
   canConfigure = true, delayAuthorization = false, recoverApproval = false, resumeStaged = false, initialConnections = [],
   financeAccounts = [financeAccount], linkedFinanceAccountUid = null, accounts = recoveredAttempt.accounts,
-  failFirstLink = false, authorizationBillingFailure = false,
+  failFirstLink = false, authorizationBillingFailure = false, nested = false,
 } = {}) {
   const mobile = viewport.width < 400;
   const context = await browser.newContext({ viewport, hasTouch: mobile, isMobile: mobile, timezoneId: "America/New_York" });
@@ -220,8 +256,11 @@ async function openConfiguration(browser, hostOrigin, siteOrigin, online, viewpo
       default: return route.fulfill({ status: 404, json: { error: { message: `Unexpected request ${path}` } } });
     }
   });
-  await page.goto(`${hostOrigin}/banking-fixture${mobile ? "?theme=light" : ""}`);
-  const frame = page.frameLocator("iframe");
+  const params = new URLSearchParams({ theme: mobile ? "light" : "dark", nested: String(nested) });
+  await page.goto(`${hostOrigin}/banking-fixture?${params}`);
+  const frame = nested
+    ? page.frameLocator('iframe[title="ERP"]').frameLocator('iframe[title="Banking configuration"]')
+    : page.frameLocator("iframe");
   try {
     await ready(frame).waitFor();
     assert.equal(await frame.getByRole("heading", { name: "Bank connections", exact: true }).count(), 0);
@@ -549,6 +588,29 @@ async function verifyAuthorizationBillingFailure({ page, frame, requests, releas
   assert.notEqual(requests[1].request_uid, first.request_uid);
 }
 
+async function verifyCommandCenterHandoff({ page, frame, requests }) {
+  await openAddBank(frame);
+  await pick(frame, "Operating company", "Northstar Austria");
+  await frame.getByRole("button", { name: "Find business banks", exact: true }).click();
+  await pick(frame, "Business bank", "Erste Bank");
+  await frame.getByRole("button", { name: "Connect", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Open external link" });
+  await dialog.waitFor();
+  assert.equal(page.context().pages().length, 1);
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await frame.getByText("The bank page did not open. Choose Open bank page to try again.", { exact: true }).waitFor();
+  await frame.getByRole("button", { name: "Open bank page", exact: true }).click();
+  await dialog.waitFor();
+  const [bankTab] = await Promise.all([
+    page.waitForEvent("popup"),
+    dialog.getByRole("button", { name: "Open in new tab", exact: true }).click(),
+  ]);
+  await bankTab.getByRole("heading", { name: "Authorize fixture bank account" }).waitFor();
+  await frame.getByText("Approve the connection in the bank tab. Banking checks for approval automatically.", { exact: true }).waitFor();
+  assert.equal(requests.length, 1);
+  await bankTab.close();
+}
+
 async function verifyRecoveredApproval({ page, frame, requests, resumeRequests, cancellationRequests, linkRequests, statusChecks }) {
   const panel = await openAddBank(frame);
   await pick(frame, "Operating company", "Northstar Austria");
@@ -669,7 +731,8 @@ async function main() {
   let siteOrigin;
   const host = createHttpServer((request, response) => {
     response.setHeader("Content-Type", "text/html; charset=utf-8");
-    response.end(hostPage(siteOrigin, new URL(request.url, "http://localhost").searchParams.get("theme") === "light"));
+    const params = new URL(request.url, "http://localhost").searchParams;
+    response.end(hostPage(siteOrigin, params.get("theme") === "light", params.get("nested") === "true"));
   });
   let server;
   let browser;
@@ -679,12 +742,19 @@ async function main() {
     const hostOrigin = `http://127.0.0.1:${host.address().port}`;
     server = await createServer({
       root: fileURLToPath(new URL("../", import.meta.url)), cacheDir,
-      define: { "import.meta.env.VITE_LOCAL_SITE_HOST_ORIGIN": JSON.stringify(hostOrigin) },
+      define: {
+        "import.meta.env.VITE_LOCAL_SITE_HOST_ORIGIN": JSON.stringify(hostOrigin),
+        "import.meta.env.VITE_COMMAND_CENTER_ORIGIN": JSON.stringify(hostOrigin),
+        "import.meta.env.VITE_CONNECTOR_FASTAPI_RELEASE_UID": JSON.stringify(apiReleaseUid),
+      },
       server: { hmr: false, watch: null },
     });
     await server.listen(0);
     siteOrigin = server.resolvedUrls.local[0].replace(/\/$/, "");
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROME_EXECUTABLE ?? "/opt/google/chrome/chrome" });
+    await verifyCommandCenterHandoff(await openConfiguration(
+      browser, hostOrigin, siteOrigin, true, { width: 1280, height: 900 }, { nested: true },
+    ));
     const online = await openConfiguration(
       browser, hostOrigin, siteOrigin, true, { width: 1280, height: 900 }, { delayAuthorization: true, failFirstLink: true },
     );

@@ -5,7 +5,7 @@ import { Button } from "@dev-mainsequence/command-center-sdk/controls";
 import { ResourceIconLabelCell } from "@dev-mainsequence/command-center-sdk/views";
 import { BankProvider, type BankGrant, type Provider } from "./BankProvider";
 import { FieldPicker, FormField } from "./FormField";
-import { BankingRequestError, requestFrom, type ConnectorRequest } from "./transport";
+import { BankingRequestError, openBankPage, requestFrom, type ConnectorRequest } from "./transport";
 import { AccountList } from "./AccountList";
 import { AccountDetail, connectionLabel } from "./AccountDetail";
 import "./configuration.css";
@@ -53,6 +53,10 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   const [pending, setPending] = useState(false);
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState("");
+  const openInCommandCenter = useCallback(
+    (url: string, signal: AbortSignal) => openBankPage(client, url, signal),
+    [client],
+  );
   const listRef = useRef<HTMLDivElement>(null);
   const detailRef = useRef<HTMLHeadingElement>(null);
   const viewport = useCommandCenterViewport();
@@ -224,7 +228,8 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
                     <CompanyPicker companies={setup.companies} value={companyUid} onChange={setCompanyUid} />
                   </FormField>
                   : <p>No operating companies are available. Close Banking, then go to <strong>Settings → Operating companies</strong> and select <strong>New record</strong>.</p>}
-                countries={bankCountries} connector={request} busy={pending} actionSize={actionSize} run={run} onConnected={connected} />}
+                countries={bankCountries} connector={request} busy={pending} actionSize={actionSize} run={run} onConnected={connected}
+                openInCommandCenter={window.parent !== window.top ? openInCommandCenter : undefined} />}
             </ApplicationPageStack>
       </section>}
     </div>}

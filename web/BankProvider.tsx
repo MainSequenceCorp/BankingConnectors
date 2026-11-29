@@ -44,7 +44,7 @@ type LinkOptionsLoad = {
 const approvalCheckInterval = 8000;
 const endedApproval = new Set(["error", "expired", "revoked", "cancelled"]);
 
-export function BankProvider({ provider, binding, companyUid, companyPicker, countries, connector, busy, actionSize, run, onConnected }: {
+export function BankProvider({ provider, binding, companyUid, companyPicker, countries, connector, busy, actionSize, run, onConnected, openInCommandCenter }: {
   provider: Provider;
   binding: string;
   companyUid: string;
@@ -55,6 +55,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
   actionSize: ButtonSize;
   run: (action: () => Promise<void>) => Promise<void>;
   onConnected: (grant: BankGrant) => void;
+  openInCommandCenter?: (url: string, signal: AbortSignal) => Promise<boolean>;
 }) {
   const [country, setCountry] = useState("AT");
   const [banks, setBanks] = useState<Choice[] | null>(null);
@@ -65,6 +66,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
   const [lookupRevision, setLookupRevision] = useState(0);
   const [popupBlocked, setPopupBlocked] = useState(false);
   const [openingApproval, setOpeningApproval] = useState(false);
+  const [handoff, setHandoff] = useState<"opening" | "opened" | "retry">();
   const [approvalIssue, setApprovalIssue] = useState<ApprovalCheckIssue>();
   const [linkOptionsLoad, setLinkOptionsLoad] = useState<LinkOptionsLoad>();
   const [linkOptionsRevision, setLinkOptionsRevision] = useState(0);
@@ -78,6 +80,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
   const connecting = useRef(false);
   const openingTab = useRef<Window | null>(null);
   const bankTab = useRef<Window | null>(null);
+  const handoffRequest = useRef<AbortController | null>(null);
   const scope = { binding };
   const prefix = "/banking/providers/" + encodeURIComponent(provider.key);
   const query = "?binding=" + encodeURIComponent(binding);
@@ -101,7 +104,9 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
     }];
   }
   const showAccessExplanation = !approvedSourceUid && consent?.state !== "active" && attempt?.state !== "cancelling";
-  const showConnect = attempt ? attempt.state === "creating" || (pendingApproval && Boolean(attempt.authorization_url) && !popupBlocked) : !!banks?.length;
+  const showConnect = attempt
+    ? attempt.state === "creating" || (pendingApproval && Boolean(attempt.authorization_url) && !popupBlocked && !openInCommandCenter)
+    : !!banks?.length;
   const setupHeading = attempt ? "Bank authorization" : "Find your bank";
 
   const restoreAttempt = useCallback((saved: Consent | null) => {
@@ -139,6 +144,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
   useEffect(() => () => {
     openingTab.current?.close();
     openingTab.current = null;
+    handoffRequest.current?.abort();
   }, []);
 
   useEffect(() => {
@@ -152,6 +158,8 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
         const updated = await connector<Consent>(prefix + "/authorizations/" + checkApprovalUid + "/" + query, undefined, controller.signal);
         if (controller.signal.aborted) return;
         if (endedApproval.has(updated.state)) {
+          handoffRequest.current?.abort();
+          setHandoff(undefined);
           setAttempt(null); setConsent(null); setPopupBlocked(false); setApprovalIssue(undefined);
           bankTab.current = null; startRequest.current = null;
           setReceipt("Bank approval ended. You can connect again.");
@@ -189,6 +197,21 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
     startRequest.current = null;
   }
 
+  async function requestBankPage(url: string) {
+    if (!openInCommandCenter || handoffRequest.current) return;
+    const controller = new AbortController();
+    handoffRequest.current = controller;
+    setHandoff("opening");
+    try {
+      const opened = await openInCommandCenter(url, controller.signal);
+      if (!controller.signal.aborted) setHandoff(opened ? "opened" : "retry");
+    } catch {
+      if (!controller.signal.aborted) setHandoff("retry");
+    } finally {
+      handoffRequest.current = null;
+    }
+  }
+
   function connect() {
     if (busy || connecting.current || lookup === "loading" || (!attempt && !bank)) return;
     if (bankTab.current && !bankTab.current.closed) {
@@ -199,7 +222,7 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
     connecting.current = true;
     setOpeningApproval(true);
     // Reserve the tab during the click so the browser preserves the user gesture.
-    const popup = window.open("about:blank", "_blank");
+    const popup = openInCommandCenter ? null : window.open("about:blank", "_blank");
     if (popup) {
       popup.opener = null;
       openingTab.current = popup;
@@ -229,7 +252,9 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
         setApprovalIssue(undefined);
         setReceipt("");
         if (!current.authorization_url) return;
-        if (popup && !popup.closed) {
+        if (openInCommandCenter) {
+          await requestBankPage(current.authorization_url);
+        } else if (popup && !popup.closed) {
           popup.location.replace(current.authorization_url);
           bankTab.current = popup;
           openingTab.current = null;
@@ -249,8 +274,10 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
   }
 
   function clearAttempt() {
+    handoffRequest.current?.abort();
     setAttempt(null); setConsent(null); setLinkOptionsLoad(undefined);
     setApprovalIssue(undefined); setPopupBlocked(false); setLinkError("");
+    setHandoff(undefined);
     bankTab.current = null;
     startRequest.current = null; cancelRequest.current = null;
     linkRequests.current.clear();
@@ -338,10 +365,14 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
     <ApplicationCard
       header={<><h2>{setupHeading}</h2><Badge variant="secondary">Read-only</Badge></>}
       footer={attempt || showConnect ? <div className="banking-actions">
-        {openingApproval && <span role="status">Waiting for the bank approval page…</span>}
+        {openingApproval && handoff !== "opening" && <span role="status">Waiting for the bank approval page…</span>}
         {showConnect && <Button size={actionSize} variant="primary" disabled={busy || (!attempt && (!bank || lookup === "loading"))}
           onClick={connect}>Connect</Button>}
-        {attempt && <Button size={actionSize} variant="ghost" disabled={busy} onClick={() => void run(cancel)}>
+        {openInCommandCenter && pendingApproval && attempt.authorization_url && <Button size={actionSize} variant="primary"
+          disabled={busy || handoff === "opening"} onClick={() => void requestBankPage(attempt.authorization_url!)}>
+          Open bank page
+        </Button>}
+        {attempt && <Button size={actionSize} variant="ghost" disabled={busy || handoff === "opening"} onClick={() => void run(cancel)}>
           {attempt.state === "cancelling" ? "Retry authorization cancellation" : "Cancel bank authorization"}
         </Button>}
       </div> : undefined}
@@ -374,7 +405,11 @@ export function BankProvider({ provider, binding, companyUid, companyPicker, cou
         </div>}
       </>}
       {pendingApproval && !approvalIssue?.stopped && <p role="status">{attempt.authorization_url
-        ? "Approve the connection in the bank tab. Banking checks for approval automatically."
+        ? openInCommandCenter && handoff !== "opened"
+          ? handoff === "opening" ? "Confirm opening the bank page in Command Center."
+            : handoff === "retry" ? "The bank page did not open. Choose Open bank page to try again."
+              : "Open the bank page to approve the connection."
+          : "Approve the connection in the bank tab. Banking checks for approval automatically."
         : "Checking your existing bank approval…"}</p>}
       {approvalIssue && <p role="status">{approvalIssue.message}</p>}
       {pendingApproval && popupBlocked && attempt.authorization_url && <p>
