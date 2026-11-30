@@ -69,13 +69,16 @@ def main():
     read = local_batch() if args.local else hosted_batch()
     cursor = None
     completed = deferred = 0
+    remaining_review_batches = 20
     while True:
         result = read(cursor)
         completed += result["completed"]
         deferred += result["deferred"]
         cursor = result["cursor"]
         if not cursor:
-            break
+            if not result.get("reconciliation_due") or remaining_review_batches == 0:
+                break
+            remaining_review_batches -= 1
     print(f"Completed scheduled windows: {completed}", flush=True)
     if deferred:
         raise RuntimeError("Account reads deferred. Pending periods are retained.")

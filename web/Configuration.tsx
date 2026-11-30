@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { StaticSiteIframeClient } from "@dev-mainsequence/command-center-sdk/embed";
 import { ApplicationCard, ApplicationPageStack, useCommandCenterViewport } from "@dev-mainsequence/command-center-sdk/layout";
 import { Button } from "@dev-mainsequence/command-center-sdk/controls";
-import { ResourceIconLabelCell } from "@dev-mainsequence/command-center-sdk/views";
+import { ResourceDetailShell, ResourceIconLabelCell } from "@dev-mainsequence/command-center-sdk/views";
 import { BankProvider, type BankGrant, type Provider } from "./BankProvider";
 import { FieldPicker, FormField } from "./FormField";
 import { BankingRequestError, openBankPage, requestFrom, type ConnectorRequest } from "./transport";
 import { AccountList } from "./AccountList";
 import { AccountDetail, connectionLabel } from "./AccountDetail";
+import { ChargeReconciliation } from "./ChargeReconciliation";
 import "./configuration.css";
 
 const binding = "banking.finance.bank-reconciliation";
@@ -46,6 +47,9 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
   const [setup, setSetup] = useState<{ access: Access; manifest: Manifest; sources: Source[]; grants: BankGrant[]; companies: Company[] }>();
   const [ownedGrants, setOwnedGrants] = useState<BankGrant[]>();
   const [bankCountries, setBankCountries] = useState<string[]>([]);
+  const [tab, setTab] = useState("accounts");
+  const [reviewAccount, setReviewAccount] = useState<string | null>(null);
+  const [chargeUid, setChargeUid] = useState<string>();
   const [companyUid, setCompanyUid] = useState("");
   const [selectedUid, setSelectedUid] = useState<string | null>(null);
   const [screen, setScreen] = useState<"accounts" | "detail" | "add">("accounts");
@@ -192,7 +196,13 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
       {erpStatus === "unavailable" && <Button size={actionSize} variant="ghost" onClick={() => setRevision(value => value + 1)}>Retry</Button>}
     </p>}
     {!setup && !failure && <p role="status">{ownedGrants ? "Checking ERP access…" : "Loading bank connections…"}</p>}
-    {(setup || ownedGrants) && <div className="banking-workspace" data-split={!narrow && (accounts.length > 0 || addingBank)}>
+    {(setup || ownedGrants) && <ResourceDetailShell embedded tabsLabel="Banking sections"
+      tabs={[{ id: "accounts", label: "Accounts" }, ...(setup?.access.can_read ? [{ id: "reconciliation", label: "Reconciliation" }] : [])]}
+      activeTabId={tab} onTabChange={setTab}>
+    {tab === "reconciliation" && setup?.access.can_read && <ChargeReconciliation accounts={accounts} label={accountLabel}
+      accountUid={reviewAccount} selectAccount={uid => { setReviewAccount(uid); setChargeUid(undefined); }}
+      chargeUid={chargeUid} open={setChargeUid} request={request} size={actionSize} />}
+    <div hidden={tab !== "accounts"} className="banking-workspace" data-split={!narrow && (accounts.length > 0 || addingBank)}>
       <div ref={listRef} hidden={!showList} className="banking-directory">
         <AccountList id="connected-accounts" title="Accounts" rows={accounts} getId={row => row.uid}
           empty="No bank connections yet" columns={[{ id: "account", header: "Account", renderCell: accountLabel }]} headerAction={canConfigure &&
@@ -209,6 +219,7 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
         <AccountDetail key={selected.uid + ":" + selected.generation} headingRef={detailRef}
           grant={selected} label={accountLabel(selected)} company={company && companyName(company)}
           currency={selectedSource?.currency_code} provider={provider} canConfigure={canConfigure}
+          onCharge={uid => { setReviewAccount(selected.uid); setChargeUid(uid); setTab("reconciliation"); }}
           request={request} binding={binding} size={actionSize} refresh={() => setRevision(value => value + 1)}
           onScheduleSaved={(config, revision) => {
             setSetup(current => current && { ...current, grants: current.grants.map(row => row.uid === selected.uid
@@ -232,6 +243,6 @@ export function Configuration({ client }: { client: StaticSiteIframeClient }) {
                 openInCommandCenter={window.parent !== window.top ? openInCommandCenter : undefined} />}
             </ApplicationPageStack>
       </section>}
-    </div>}
+    </div></ResourceDetailShell>}
   </ApplicationPageStack>;
 }

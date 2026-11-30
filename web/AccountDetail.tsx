@@ -54,10 +54,10 @@ function SyncHistory({ grant, binding, request, syncable, size, onSelect }: {
   </ApplicationPageStack>;
 }
 
-export function AccountDetail({ grant, label, headingRef, company, currency, provider, canConfigure, request, binding, size, refresh, onScheduleSaved }: {
+export function AccountDetail({ grant, label, headingRef, company, currency, provider, canConfigure, request, binding, size, refresh, onCharge, onScheduleSaved }: {
   grant: BankGrant; label: string; headingRef: Ref<HTMLHeadingElement>; company?: string; currency?: string;
   provider?: Provider; canConfigure: boolean; request: ConnectorRequest; binding: string; size: ButtonSize;
-  refresh: () => void; onScheduleSaved: (config: SyncConfiguration, revision: string) => void;
+  refresh: () => void; onCharge: (uid: string) => void; onScheduleSaved: (config: SyncConfiguration, revision: string) => void;
 }) {
   const [tab, setTab] = useState("overview");
   const [review, setReview] = useState<{ path: string; window?: SyncWindow }>();
@@ -111,7 +111,7 @@ export function AccountDetail({ grant, label, headingRef, company, currency, pro
     {tab === "transactions" && (syncable && provider ? <ApplicationPageStack>
       {review?.window && <p>Scheduled period · <AccountTime value={review.window.start} timeZone="UTC" fallback="Unknown" /> – <AccountTime value={review.window.end} timeZone="UTC" fallback="Unknown" /></p>}
       <AccountTransactions grant={grant} provider={provider} binding={binding} request={request} size={size}
-        path={review?.path ?? (lastRun ? previewPath(lastRun) : undefined)} onRead={path => setReview({ path })} refresh={refresh} />
+        path={review?.path ?? (lastRun ? previewPath(lastRun) : undefined)} onRead={path => setReview({ path })} refresh={refresh} onCharge={onCharge} />
     </ApplicationPageStack> : <p>Transaction reads are unavailable for this connection.</p>)}
     {tab === "history" && <SyncHistory grant={grant} binding={binding} request={request} syncable={syncable} size={size}
       onSelect={window => { setReview({ path: previewPath(window.run_uid), window }); setTab("transactions"); }} />}

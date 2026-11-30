@@ -175,6 +175,8 @@ def due_accounts(base, after_uid=None, limit=50):
 
 def run_batch(base, provider_for, after_uid=None, *, limit=5):
     """Visit each subscriber once per pass, oldest unfinished window first."""
+    from .charges import Charges
+
     page = due_accounts(base, after_uid, limit)
     completed = deferred = 0
     for row in page:
@@ -214,7 +216,10 @@ def run_batch(base, provider_for, after_uid=None, *, limit=5):
         else:
             # The grant allows four unattended reads per day. Keep the rest due.
             defer_read(base, ScheduledRead.from_row(row), "quota")
+    review = Charges(base, verify_consent=lambda actor, connection, source:
+                     provider_for(source["provider"]).verify_charge_consent(actor, connection, source))
     return {
+        "reconciliation_due": review.scheduled(),
         "completed": completed,
         "deferred": deferred,
         "cursor": str(page[-1]["uid"]) if len(page) == limit else None,

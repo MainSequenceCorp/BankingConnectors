@@ -3,10 +3,13 @@ import { Button, type ButtonSize } from "@dev-mainsequence/command-center-sdk/co
 import { ApplicationPageStack } from "@dev-mainsequence/command-center-sdk/layout";
 import { EntitySummary } from "@dev-mainsequence/command-center-sdk/views";
 import { BankTransactionSync, type BankGrant, type Provider } from "./BankProvider";
+import { chargeStates, type ChargeState } from "./ChargeStatus";
 import { BankingRequestError, type ConnectorRequest } from "./transport";
 
 type Booking = {
   row_locator: number;
+  bank_charge_uid?: string;
+  bank_charge_state?: ChargeState;
   booking_status?: "booked" | "pending";
   booking_date?: string | null;
   value_date?: string | null;
@@ -29,8 +32,8 @@ const bookingDiagnostics: Record<string, string> = {
   unexpected_currency: "The transaction currency differs from the connected account currency.",
 };
 
-function BookingSummary({ row, pending, actionSize, onSubmit }: { row: Booking; pending: boolean; actionSize: ButtonSize; onSubmit: () => void }) {
-  const canSubmit = Boolean(row.claim_token && row.commit_claim_token);
+function BookingSummary({ row, pending, actionSize, onSubmit, onCharge }: { row: Booking; pending: boolean; actionSize: ButtonSize; onSubmit: () => void; onCharge: (uid: string) => void }) {
+  const canSubmit = Boolean(!row.bank_charge_uid && row.claim_token && row.commit_claim_token);
   const amount = [row.signed_amount, row.currency_code].filter(Boolean).join(" ");
   const fields = [
     { key: "counterparty", label: "Counterparty", value: row.counterparty_name },
@@ -45,6 +48,7 @@ function BookingSummary({ row, pending, actionSize, onSubmit }: { row: Booking; 
       entity: { id: row.row_locator, type: "Bank transaction", title: amount || "Bank transaction" },
       badges: [
         ...(row.booking_status ? [{ key: "status", label: row.booking_status === "booked" ? "Booked" : "Pending" }] : []),
+        ...(row.bank_charge_state ? [{ key: "charge-review", label: chargeStates[row.bank_charge_state] }] : []),
         ...(row.correction ? [{ key: "correction", label: row.correction === "reversal" ? "Reversal" : "Correction" }] : []),
       ],
       inline_fields: fields,
@@ -52,17 +56,17 @@ function BookingSummary({ row, pending, actionSize, onSubmit }: { row: Booking; 
       stats: [],
       summary_warning: row.diagnostic
         ? bookingDiagnostics[row.diagnostic] ?? "This transaction is unavailable for Finance review."
-        : canSubmit ? null : "This transaction is unavailable for Finance review.",
+        : canSubmit || row.bank_charge_uid ? null : "This transaction is unavailable for Finance review.",
     }}
-    actions={canSubmit ? <Button size={actionSize} disabled={pending} onClick={onSubmit}>Submit booking to Finance</Button> : undefined}
+    actions={row.bank_charge_uid ? <Button size={actionSize} onClick={() => onCharge(row.bank_charge_uid!)}>Open charge review</Button> : canSubmit ? <Button size={actionSize} disabled={pending} onClick={onSubmit}>Submit booking to Finance</Button> : undefined}
   />;
 }
 
 type BookingPage = { items: Booking[]; next_cursor?: string };
 
-export function AccountTransactions({ grant, provider, binding, size, request, path, onRead, refresh }: {
+export function AccountTransactions({ grant, provider, binding, size, request, path, onRead, refresh, onCharge }: {
   grant: BankGrant; provider: Provider; binding: string; size: ButtonSize; request: ConnectorRequest;
-  path?: string; onRead: (path: string) => void; refresh: () => void;
+  path?: string; onRead: (path: string) => void; refresh: () => void; onCharge: (uid: string) => void;
 }) {
   const [manual, setManual] = useState(false);
   const [page, setPage] = useState<BookingPage>();
@@ -106,7 +110,7 @@ export function AccountTransactions({ grant, provider, binding, size, request, p
     {path && !page && !error && <p role="status">Loading transactions…</p>}
     {page && <section aria-label="Transactions ready for review"><ApplicationPageStack>
       {page.items.length === 0 && <p>No transactions in this sync.</p>}
-      {page.items.map(row => <BookingSummary key={row.row_locator} row={row} pending={busy} actionSize={size} onSubmit={() => void run(async () => {
+      {page.items.map(row => <BookingSummary key={row.row_locator} row={row} onCharge={onCharge} pending={busy} actionSize={size} onSubmit={() => void run(async () => {
         await request("/banking/bookings/deliver/", { reference: crypto.randomUUID(), review: row.claim_token, commit: row.commit_claim_token });
         setNotice("Booking submitted for Finance review.");
       })} />)}

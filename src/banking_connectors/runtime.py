@@ -46,13 +46,14 @@ BANK_LINK_ERRORS = {
 
 
 class BankingError(Exception):
-    def __init__(self, status, code, message, *, provider_failure: ProviderFailure | None = None):
+    def __init__(self, status, code, message, *, provider_failure: ProviderFailure | None = None, details=None):
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
         self.provider_failure = provider_failure
+        self.details = details or {}
 
     def error_document(self):
-        error = {"code": self.code, "message": self.message}
+        error = {"code": self.code, "message": self.message, **self.details}
         failure = self.provider_failure
         if failure:
             if failure.code:
@@ -244,6 +245,46 @@ class ERP:
             raise BankingError(
                 503, "erp_unavailable", "ERP banking authorization is unavailable"
             ) from exc
+
+    def finance(self, method, path, actor, *, payload=None, scheduled=False):
+        """Call only the fixed Finance namespace, preserving its reviewed conflict codes."""
+        route = "/api/finance/v1" + path
+        try:
+            options = {} if payload is None else {"json": payload}
+            if self.config.local_origin:
+                with httpx.Client(timeout=12, trust_env=False, follow_redirects=False) as client:
+                    response = client.request(
+                        method, self.config.local_origin + route,
+                        headers={PEER_HEADER: self.config.peer_token}, **options,
+                    )
+            else:
+                requester = None if scheduled else (User.get_requester() or User.get_logged_user())
+                if not scheduled and (not requester or uuid(requester.uid) != actor):
+                    raise BankingError(403, "finance_denied", "Finance requires a verified Banking requester")
+                response = ResourceRelease.by_uid(self.config.erp_release).request(
+                    method, route, timeout=12, ready_timeout=15, idempotent=method == "GET",
+                    act_for_requester=not scheduled,
+                    allow_redirects=False, **options,
+                )
+            if response.status_code == 200:
+                data = response.json()
+                if isinstance(data, dict):
+                    return data
+            if response.status_code in {401, 403, 404, 409, 422}:
+                data = response.json().get("error") or {}
+                code = data.get("code") or "finance_denied"
+                details = {
+                    key: data[key] for key in ("movement_uid", "movement_version", "candidates")
+                    if key in data
+                }
+                raise BankingError(response.status_code, code, "Finance could not accept this banking action", details=details)
+        except BankingError:
+            raise
+        except (PermissionDeniedError, ReleaseRequesterError, RequestIdentityError) as exc:
+            raise BankingError(403, "finance_denied", "Finance denied this banking action") from exc
+        except Exception as exc:
+            raise BankingError(503, "finance_unavailable", "Finance could not confirm the result. Retry to check it.") from exc
+        raise BankingError(503, "finance_unavailable", "Finance could not confirm the result. Retry to check it.")
 
     def admit(self, actor, *, configure=False):
         data = self.post(
